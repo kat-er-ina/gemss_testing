@@ -19,7 +19,10 @@
 #       random start, 3 priors (exact 0.03, ss 0.03, EB-scale Student-t) x noise {lasso (fixed at the CV-lasso
 #       estimate), temper-lasso (1 -> CV-lasso over 4000 of 6000 steps), temper-oracle (ceiling)}, seeds 1-25; the
 #       unit and fixed-oracle partners are the D jobs
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F   (submits only). Results: ~/amvi_compare/results/prior/
+#   G   sec. 50.12 the paper's RQ1 methods on the distinct design (user 2026-11-29: "yes, go"): tuned_compare.py
+#       --structure distinct, seeds 1-25, each method over its own grid: GEMSSjoint (published GEMSS, K grid), ALFESE,
+#       MASK, ENS (3000 restarts), BBSSL, ENUM; GEMSSjoint / ENS / BBSSL in 5 chunks of 5 seeds
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -115,6 +118,20 @@ F)
       t=F_${vn}_${nz}; sub $t $tl "$HDR; $RQ $vargs --noise $nz --out $R/$t.csv"
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F"; exit 1 ;;
+G)
+  RHDR="$HDR; . /etc/profile >/dev/null 2>&1; type module >/dev/null 2>&1 || . /opt/ohpc/admin/lmod/lmod/init/bash; \
+export MODULEPATH=/opt/ohpc/pub/modulefiles; module load R/4.2.1-foss-2022a; export R_LIBS_USER=\$HOME/R/bbssl_lib; \
+command -v Rscript || exit 3; unset PYTHONPATH"
+  TC="../.venv/bin/python diagnostics/tuned_compare.py --structure distinct --torchseed"
+  for meth in ALFESE MASK ENUM; do
+    t=G_${meth}; sub $t 3:00:00 "$HDR; $TC --method $meth --seeds $(seq -s ' ' 1 25) --out $R/$t.csv"
+  done
+  for meth in GEMSSjoint ENS BBSSL; do
+    case $meth in GEMSSjoint) tl=6:00:00; h="$HDR" ;; ENS) tl=4:00:00; h="$HDR" ;; BBSSL) tl=12:00:00; h="$RHDR" ;; esac
+    for c in 1 2 3 4 5; do
+      t=G_${meth}_c$c; sub $t $tl "$h; $TC --method $meth --seeds $(seq -s ' ' $((5*c-4)) $((5*c))) --out $R/$t.csv"
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

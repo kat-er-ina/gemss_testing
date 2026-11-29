@@ -191,6 +191,37 @@ def temper(pdir, *_):
                   f" -> {'FIXES the search' if ok else 'no fix'}")
 
 
+def baselines(pdir, *_):
+    """Sec. 50.12: the paper's RQ1 methods on the distinct design (G_*.csv, tuned_compare.py). Per method the grid
+    setting with the best seed-mean planted recovery (generous to every method), and the one with the best
+    union-F1 (the paper's RQ1 choice). GEMSS's F3J priors from stage 1c (C_distinct_*) for reference.
+    Readings fixed in sec. 50.12 before the results."""
+    d = load(pdir, "G_*.csv")
+    M = ["n_planted_found", "n_planted_found50", "planted_recovery", "sol_recovered_08", "union_f1", "dissim",
+         "fit_seconds"]
+    print("rows per method:", d.groupby("method").size().to_dict(), " seeds:", d.seed.nunique())
+    g = d.groupby(["method", "hp"])[M].mean().dropna(subset=["planted_recovery", "union_f1"])
+    missing = sorted(set(d.method) - set(g.index.get_level_values(0)))
+    if missing:
+        print("no valid results for:", missing)
+    for crit in ["planted_recovery", "union_f1"]:
+        best = g.loc[g.groupby(level=0)[crit].idxmax()].sort_values("planted_recovery", ascending=False)
+        print(f"\n== best grid setting per method by seed-mean {crit}")
+        print(best.round(3).to_string())
+    c = load(pdir, "C_distinct_*.csv")
+    if len(c):
+        c["variant"] = c.apply(label, axis=1)
+        print("\n== reference: GEMSS F3J priors, stage 1c (sec. 50.7), same data")
+        print(c.groupby("variant")[["n_planted_found", "n_planted_found50", "planted_recovery", "union_f1"]]
+              .mean().sort_values("planted_recovery", ascending=False).round(3).to_string())
+    best = g.loc[g.groupby(level=0)["planted_recovery"].idxmax()]
+    print("\n== reading (sec. 50.12): a method recovers the alternatives if it finds >= 1.0 of 3 planted solutions"
+          " (Jaccard >= 0.8) on average at its best setting")
+    for (meth, hp), r in best.iterrows():
+        print(f"  {meth:11s} {hp:32s} found {r.n_planted_found:.2f}  -> "
+              f"{'RECOVERS' if r.n_planted_found >= 1.0 else 'does not recover'}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines}[mode](sys.argv[1], sys.argv[2], sys.argv[3])

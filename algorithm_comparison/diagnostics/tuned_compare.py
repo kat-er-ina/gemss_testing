@@ -12,7 +12,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.hard_data_factory import (generate_overlapping_dataset,
-                                    generate_overlapping_dataset_equicorr)
+                                    generate_overlapping_dataset_equicorr,
+                                    generate_distinct_solutions)
 from src.evaluation import calculate_structural_metrics, calculate_metrics, _jaccard
 from src.wrappers.mechanism_gemss import MechanismGEMSSWrapper
 from src.wrappers.sklearn_wrappers import (RandomizedLassoEnsembleWrapper,
@@ -191,9 +192,12 @@ def main():
                     help="generator noise_std = Gaussian FEATURE noise added to X (RQ6 noise sweep)")
     ap.add_argument("--nan", type=float, default=0.0,
                     help="generator nan_ratio / missing fraction (RQ6 missingness sweep)")
-    ap.add_argument("--structure", choices=["latent", "equicorr"], default="latent",
+    ap.add_argument("--structure", choices=["latent", "equicorr", "distinct"], default="latent",
                     help="T4 covariance mechanism: 'latent' (default, shared low-rank "
-                         "factor -- unchanged) or 'equicorr' (per-block equicorrelation).")
+                         "factor -- unchanged) or 'equicorr' (per-block equicorrelation). "
+                         "'distinct' (plan sec. 50.12): generate_distinct_solutions, 3 disjoint blocks of D, "
+                         "each a full solution in which every feature is needed (--overlap, --rank, --nan, "
+                         "--nonlinear, --noise-dist ignored).")
     ap.add_argument("--nonlinear", action="store_true",
                     help="T7(a): non-additive response (linear + factor interaction). "
                          "Off by default -> unchanged linear response.")
@@ -261,16 +265,26 @@ def main():
                                       "fit_seconds", "peak_mem_mb",
                                       "structure", "nonlinear", "noise_dist",
                                       "latent_rank", "gemss_overrides",
-                                      "y_noise", "lik_scale_raw"])
+                                      "y_noise", "lik_scale_raw",
+                                      # plan sec. 50.12, as in prior_rq1.py: per planted solution the best
+                                      # Jaccard among the returned ones (mean, count >= 0.8, count >= 0.5),
+                                      # and the one-to-one (Hungarian) count >= 0.8
+                                      "planted_recovery", "n_planted_found", "n_planted_found50",
+                                      "sol_recovered_08"])
     w.writeheader(); f.flush()
     gen = (generate_overlapping_dataset_equicorr if args.structure == "equicorr"
            else generate_overlapping_dataset)
     extra = {"signal_frac": args.signal_frac} if args.structure == "equicorr" else {}
     for seed in args.seeds:
-        X, y, truth, planted = gen(
-            n_samples=args.n, n_features=args.p, n_solutions=3, sparsity=args.D,
-            latent_rank=args.rank, overlap=args.overlap, noise_std=args.noise, nan_ratio=args.nan,
-            binarize=False, nonlinear=args.nonlinear, noise_dist=args.noise_dist, seed=seed, **extra)
+        if args.structure == "distinct":
+            X, y, truth, planted = generate_distinct_solutions(
+                n_samples=args.n, n_features=args.p, n_solutions=3, sparsity=args.D, noise_std=args.noise,
+                binarize=False, seed=seed)
+        else:
+            X, y, truth, planted = gen(
+                n_samples=args.n, n_features=args.p, n_solutions=3, sparsity=args.D,
+                latent_rank=args.rank, overlap=args.overlap, noise_std=args.noise, nan_ratio=args.nan,
+                binarize=False, nonlinear=args.nonlinear, noise_dist=args.noise_dist, seed=seed, **extra)
         sd_clean = float(np.std(y))
         if args.y_noise > 0:                  # R8b: response noise, identical across arms
             y = y + np.random.default_rng(10000 + seed).normal(0.0, args.y_noise * sd_clean, size=len(y))
@@ -281,6 +295,7 @@ def main():
                 import torch; torch.manual_seed(seed)
             meta = {}                         # GEMSS fit fills elbo / n_iter here
             supports_str, pred_mean, pred_best = "", float("nan"), float("nan")
+            prec, nfound, nfound50, hung08 = float("nan"), float("nan"), float("nan"), float("nan")
             fit_seconds = float("nan")
             try:
                 t_fit = time.perf_counter()
@@ -289,6 +304,10 @@ def main():
                 m = calculate_structural_metrics(sols, planted)
                 uf = calculate_metrics(sols, set(truth), X.shape[1])["F1_Score"]
                 f1, err, dis = m["sol_f1"], m["overlap_struct_err"], _dissim(sols)
+                ret = [set(s["support"]) for s in sols.values() if s.get("support")]
+                best = [max((_jaccard(set(b), r) for r in ret), default=0.0) for b in planted.values()]
+                prec, nfound = float(np.mean(best)), int(sum(b >= 0.8 for b in best))
+                nfound50, hung08 = int(sum(b >= 0.5 for b in best)), m.get("sol_recovered_0.8", float("nan"))
                 # T2: actual per-solution supports; T1: model-agnostic held-out predictive
                 supports_str = serialize_supports(sols)
                 preds = [held_out_predictive(X, y, s["support"], seed)
@@ -314,7 +333,9 @@ def main():
                         "structure": args.structure, "nonlinear": int(args.nonlinear),
                         "noise_dist": args.noise_dist,
                         "latent_rank": args.rank, "gemss_overrides": overrides_str,
-                        "y_noise": args.y_noise, "lik_scale_raw": c_raw})
+                        "y_noise": args.y_noise, "lik_scale_raw": c_raw,
+                        "planted_recovery": prec, "n_planted_found": nfound,
+                        "n_planted_found50": nfound50, "sol_recovered_08": hung08})
             f.flush()
             if args.dump_dir:
                 arrs = {k: meta[k] for k in ("mu", "var", "alpha", "bb_beta", "bb_gamma")
