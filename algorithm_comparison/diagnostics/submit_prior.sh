@@ -22,9 +22,12 @@
 #   G   sec. 50.12 the paper's RQ1 methods on the distinct design (user 2026-11-29: "yes, go"): tuned_compare.py
 #       --structure distinct, seeds 1-25, each method over its own grid: GEMSSjoint (published GEMSS, K grid), ALFESE,
 #       MASK, ENS (3000 restarts), ENUM; GEMSSjoint / ENS in 5 chunks of 5 seeds
+#   H   sec. 50.14 the same five fast methods (no BB-SSL) on the four stage-1c regression designs (user 2026-11-29:
+#       "go"): latent rank 5, latent rank 10, block-equicorrelation, latent rank 2 at p 1000; seeds 1-25 (same data as
+#       the C jobs); one job per method at p 200, GEMSSjoint / ENS in 5 chunks of 5 seeds at p 1000
 #   GB  sec. 50.12 BB-SSL: one job per seed, 23 h (a single fit at lambda0 = 5 takes > 13 min on this design, so the
 #       first 5-seed chunks of G would have hit 12 h; they were cancelled before any fit finished)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB   (submits only). Results: ~/amvi_compare/results/prior/
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -142,6 +145,24 @@ command -v Rscript || exit 3; unset PYTHONPATH"
   for s in $(seq 1 25); do
     t=G_BBSSL_s$s; sub $t 23:00:00 "$RHDR; $TC --method BBSSL --seeds $s --out $R/$t.csv"
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB"; exit 1 ;;
+H)
+  TC="../.venv/bin/python diagnostics/tuned_compare.py --torchseed"
+  for design in "latr5|--structure latent --rank 5" "latr10|--structure latent --rank 10" \
+                "equicorr|--structure equicorr" "latr2p1000|--structure latent --p 1000"; do
+    dn=${design%%|*}; dargs=${design#*|}
+    for meth in ALFESE MASK ENUM GEMSSjoint ENS; do
+      if [ $dn = latr2p1000 ] && { [ $meth = GEMSSjoint ] || [ $meth = ENS ]; }; then
+        for c in 1 2 3 4 5; do
+          t=H_${dn}_${meth}_c$c
+          sub $t 12:00:00 "$HDR; $TC $dargs --method $meth --seeds $(seq -s ' ' $((5*c-4)) $((5*c))) --out $R/$t.csv"
+        done
+      else
+        case $meth in GEMSSjoint) tl=6:00:00 ;; ENS) tl=4:00:00 ;; *) tl=3:00:00 ;; esac
+        [ $dn = latr2p1000 ] && tl=6:00:00
+        t=H_${dn}_${meth}; sub $t $tl "$HDR; $TC $dargs --method $meth --seeds $(seq -s ' ' 1 25) --out $R/$t.csv"
+      fi
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

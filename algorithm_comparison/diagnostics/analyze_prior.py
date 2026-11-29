@@ -222,6 +222,42 @@ def baselines(pdir, *_):
               f"{'RECOVERS' if r.n_planted_found >= 1.0 else 'does not recover'}")
 
 
+def dmap(pdir, *_):
+    """Sec. 50.14: the paper's methods across designs (G_* = distinct, H_* = stage-1c regression designs). Per design
+    and method the grid setting with the best seed-mean planted recovery (as in sec. 50.12); paired differences
+    against the published GEMSS (GEMSSjoint at its own best setting). GEMSS's best F3J prior from stage 1c for
+    reference. Readings fixed in sec. 50.14 before the results."""
+    d = pd.concat([load(pdir, "G_*.csv"), load(pdir, "H_*.csv")], ignore_index=True)
+    d["design"] = np.where(d.structure == "distinct", "distinct",
+                           np.where(d.structure == "equicorr", "equicorr",
+                                    "latr" + d.latent_rank.astype(str) + np.where(d.p > 200, "p" + d.p.astype(str), "")))
+    M = ["n_planted_found", "planted_recovery", "union_f1", "dissim"]
+    cname = {"latr2p1000": "latr2p1000"}
+    for dz, x in d.groupby("design"):
+        g = x.groupby(["method", "hp"])[M].mean().dropna(subset=["planted_recovery", "union_f1"])
+        best = g.loc[g.groupby(level=0)["planted_recovery"].idxmax()]
+        print(f"\n==== {dz}: rows per method {x.groupby('method').size().to_dict()}")
+        print(best.sort_values("planted_recovery", ascending=False).round(3).to_string())
+        if "GEMSSjoint" not in best.index.get_level_values(0):
+            continue
+        ghp = best.loc["GEMSSjoint"].index[0]
+        gj = x[(x.method == "GEMSSjoint") & (x.hp == ghp)].set_index("seed")
+        print(f"  paired vs published GEMSS ({ghp}): method - GEMSS, '*' = 95 % CI excludes 0: recovery | union-F1")
+        for (meth, hp), _ in best.iterrows():
+            if meth == "GEMSSjoint":
+                continue
+            o = x[(x.method == meth) & (x.hp == hp)].set_index("seed")
+            print(f"    {meth:6s} {short(o.planted_recovery - gj.planted_recovery):>8s}  {short(o.union_f1 - gj.union_f1):>8s}")
+        c = load(pdir, f"C_{dz}_*.csv")
+        if len(c):
+            c["variant"] = c.apply(label, axis=1)
+            r = c.groupby("variant")[["n_planted_found", "planted_recovery", "union_f1"]].mean()
+            b = r.planted_recovery.idxmax()
+            print(f"  reference GEMSS F3J (sec. 50.7): shipped mc/0.1 recovery {r.loc['mc/0.1', 'planted_recovery']:.3f}"
+                  f" union-F1 {r.loc['mc/0.1', 'union_f1']:.3f}; best {b} {r.loc[b, 'planted_recovery']:.3f} /"
+                  f" {r.loc[b, 'union_f1']:.3f}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
