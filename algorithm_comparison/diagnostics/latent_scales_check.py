@@ -6,8 +6,10 @@
    by a constant (the normalisation).
 3. WeightFixRunner.lat_terms (widths fixed / prop / free) vs autograd of an independent implementation of the full
    model log p(y, z, u[, w]): gradient and Hessian diagonal over the extended latent.
-4. --smoke: prior_rq1.py --latent fixed|prop|free, short runs.
-Usage: latent_scales_check.py [--smoke OUTDIR]
+4. --optim [T]: the optimiser. K = 1, WeightFixRunner's ngvi updates vs reparameterisation-gradient VI (Adam) on the
+   same ELBO, same start; Polyak-averaged optima must agree (0.25 posterior s.d. per coefficient, 0.1 on the log scales).
+5. --smoke: prior_rq1.py --latent fixed|prop|free, short runs.
+Usage: latent_scales_check.py [--optim [T]] [--smoke OUTDIR]
 """
 import math, os, subprocess, sys
 import numpy as np, torch
@@ -107,6 +109,52 @@ for width in ["fixed", "prop", "free"]:
     ga, Ha = hess_diag(full, xx)
     print(f" width {width}:")
     report("log p", lp, full(x)); report("gradient", gp, ga); report("Hessian diag", Hp, Ha)
+
+if "--optim" in sys.argv:
+    # 4. The optimiser: one component (K = 1), the ngvi updates of WeightFixRunner vs an independent optimiser of the same
+    # ELBO (reparameterisation gradients, Adam, q = N(m, diag exp(2 rho)) over the extended latent, log p by autograd
+    # through lat_terms). Both started at the same point; iterates averaged over the last quarter (Polyak). Agreement
+    # required on every coordinate within 0.25 posterior s.d., and on log sigma^2 (and log s) within 0.1.
+    print("4. ngvi vs reparameterisation-gradient VI (Adam), K = 1")
+    torch.set_default_dtype(torch.float32)
+    n, p, D = 80, 20, 3
+    g = np.random.default_rng(7)
+    X = g.normal(size=(n, p)); y = X[:, :D] @ np.array([2.0, -1.5, 1.0]) + 0.5 * g.normal(size=n)
+    T = int(sys.argv[sys.argv.index("--optim") + 1]) if len(sys.argv) > sys.argv.index("--optim") + 1 and \
+        sys.argv[sys.argv.index("--optim") + 1].isdigit() else 8000
+    for width, tau in [("fixed", 0.1), ("prop", 0.1), ("free", 0.1)]:
+        torch.manual_seed(1)
+        sel = BayesianFeatureSelector(n_features=p, n_components=1, X=X, y=y, prior="sss", sss_sparsity=D,
+                                      var_slab=32.0, var_spike=tau, batch_size=16, n_iter=T)
+        r = make_runner(sel, "ngvi", step_rule="invL", latent=dict(width=width))
+        m0, v0 = r.mu[0].clone(), (1.0 / r.prec[0]).clone()
+        acc, cnt = torch.zeros_like(m0), 0
+        for t in range(T):
+            r.run(1)
+            if t >= 3 * T // 4:
+                acc += r.mu[0]; cnt += 1
+        m_ng, sd_ng = acc / cnt, (1.0 / r.prec[0]).sqrt()
+        torch.manual_seed(2)
+        m = m0.clone().requires_grad_(True); rho = (0.5 * torch.log(v0)).clone().requires_grad_(True)
+        opt = torch.optim.Adam([m, rho], lr=0.01)
+        sch = torch.optim.lr_scheduler.MultiStepLR(opt, [T // 2, 3 * T // 4], 0.3)
+        acc2, cnt2 = torch.zeros_like(m0), 0
+        for t in range(T):
+            x = m + torch.randn(32, m.shape[0]) * rho.exp()
+            lp, *_ = r.lat_terms(x)
+            obj = lp.mean() + rho.sum()
+            opt.zero_grad(); (-obj).backward(); opt.step(); sch.step()
+            if t >= 3 * T // 4:
+                acc2 += m.detach(); cnt2 += 1
+        m_ad, sd_ad = acc2 / cnt2, rho.detach().exp()
+        dz = ((m_ng - m_ad).abs() / torch.maximum(sd_ng, sd_ad))[:p]
+        dth = (m_ng - m_ad).abs()[p:]
+        good = bool(dz.max() < 0.25 and dth.max() < 0.1)
+        ok &= good
+        th = lambda v: " ".join(f"{float(q):.3f}" for q in v[p:])
+        print(f"  {width:5s}: theta ngvi [{th(m_ng)}] adam [{th(m_ad)}] (log sigma^2[, log s]); max |dz|/sd "
+              f"{float(dz.max()):.3f}, max |dtheta| {float(dth.max()):.3f}; sd ratio ngvi/adam theta "
+              f"[{' '.join(f'{float(a / b):.2f}' for a, b in zip(sd_ng[p:], sd_ad[p:]))}]  {'OK' if good else 'FAIL'}")
 
 print("ALL OK" if ok else "SOME CHECKS FAILED")
 if "--smoke" in sys.argv:
