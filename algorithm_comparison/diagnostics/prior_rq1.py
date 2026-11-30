@@ -31,6 +31,16 @@ Sec. 50.10 (likelihood tempering towards an external noise estimate) adds
                            computed and recorded for every run as lasso_var)
   --noise temper-lasso     sigma^2 moved geometrically from 1 (GEMSS) to sigma2_lasso over the first --temper-T steps
   --noise temper-oracle    the same path to the oracle (ceiling)
+
+Sec. 50.18 (noise and spike width as per-component latents; user 2026-11-30: "build and test") adds
+  --latent fixed|prop|free  every component gets its own noise variance sigma^2_k (latent coordinate u = log sigma^2,
+                           started at GEMSS's 1, prior N(0, 3^2)); spike s.d. 'fixed' at --var-spike (independent
+                           prior), 'prop' = var_spike * sigma_k with slab var_slab * sigma_k (conjugate scaling), or
+                           'free' = a further latent coordinate w = log s, started at --var-spike, prior
+                           N(log 0.1, 2^2). Normalised densities. Unit noise (--noise unit) only.
+  and records per component (in component order): lat_sigma2, lat_sd_log_sigma2, lat_spike, lat_alpha and the raw
+  top-D supports (raw_supports), plus the planted solutions (planted) and each one's OLS residual variance
+  (oracle_each).
 """
 import argparse, os, sys, time
 import numpy as np, pandas as pd, torch
@@ -66,6 +76,16 @@ def make_data(a, seed):
                                        binarize=a.binarize, seed=seed)
 
 
+def lat_cols(a, W, raw, oracle_each, pl):
+    """Sec. 50.18 columns (empty strings when --latent none, so all CSVs share the header)."""
+    L = getattr(W, "latent_", None) if a.latent != "none" else None
+    j = lambda v: ";".join(f"{x:.6g}" for x in v)
+    return dict(latent=a.latent, lat_sigma2=j(L["sigma2"]) if L else "", lat_sd_log_sigma2=j(L["sd_log_sigma2"]) if L else "",
+                lat_spike=j(L["spike"]) if L else "", lat_alpha=j(L["alpha"]) if L else "",
+                raw_supports=";".join(",".join(map(str, r)) for r in raw), oracle_each=j(oracle_each),
+                planted=";".join(",".join(map(str, sorted(b))) for b in pl))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prior", choices=["mc", "exact", "ss", "student"], default="mc")
@@ -85,6 +105,7 @@ def main():
                     default="unit")
     ap.add_argument("--temper-T", dest="temper_T", type=int, default=4000)
     ap.add_argument("--init", choices=["default", "planted"], default="default")
+    ap.add_argument("--latent", choices=["none", "fixed", "prop", "free"], default="none")
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 26)))
     ap.add_argument("--n-iter", dest="n_iter", type=int, default=None)
     ap.add_argument("--out", required=True)
@@ -98,13 +119,17 @@ def main():
         P = X.shape[1]
         pl = [list(v) for v in (planted.values() if isinstance(planted, dict) else planted)]
         ols = [LinearRegression(fit_intercept=False).fit(X[:, b], y) for b in pl]
-        oracle = float(np.mean([np.mean((y - m.predict(X[:, b])) ** 2) for m, b in zip(ols, pl)]))
+        oracle_each = [float(np.mean((y - m.predict(X[:, b])) ** 2)) for m, b in zip(ols, pl)]
+        oracle = float(np.mean(oracle_each))
         las = LassoCV(cv=5, random_state=seed, max_iter=20000).fit(X, y)
         lasso_var = float(((y - las.predict(X)) ** 2).sum()) / max(len(y) - int((las.coef_ != 0).sum()), 1)
         a.noise_opts = {"unit": None, "eb": dict(mode="eb", start=1.0), "oracle": dict(mode="fixed", var=oracle),
                         "lasso": dict(mode="fixed", var=lasso_var),
                         "temper-lasso": dict(mode="temper", start=1.0, var=lasso_var, T=a.temper_T),
                         "temper-oracle": dict(mode="temper", start=1.0, var=oracle, T=a.temper_T)}[a.noise]
+        if a.latent != "none" and a.noise != "unit":
+            raise SystemExit("--latent replaces the noise setting: use --noise unit")
+        a.latent_opts = None if a.latent == "none" else dict(width=a.latent)
         a.init_mu = None
         if a.init == "planted":
             mu = np.zeros((K, P))
@@ -133,7 +158,7 @@ def main():
                          planted_recovery_raw=float(np.mean(best_raw)),
                          n_planted_found_raw=int(sum(b >= 0.8 for b in best_raw)),
                          share_signal=float(np.mean([len(set(r) & set(truth)) / len(r) for r in ret])) if ret else np.nan,
-                         n_distinct_raw=len(set(raw)), elbo=elbo, fit_seconds=secs,
+                         n_distinct_raw=len(set(raw)), elbo=elbo, fit_seconds=secs, **lat_cols(a, W, raw, oracle_each, pl),
                          solutions=";".join(",".join(map(str, sorted(s))) for s in ret)))
         print(f"  {a.prior} spike {a.var_spike} t({a.t_df},{a.t_scale}) seed {seed}: union-F1 {uf:.3f} "
               f"planted {np.mean(best):.2f} found {rows[-1]['n_planted_found']} ({secs:.0f}s)", flush=True)

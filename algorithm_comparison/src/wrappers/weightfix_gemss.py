@@ -102,6 +102,47 @@ def logq_terms(z, mu, var, la):
     return lq, g, H, r
 
 
+def sss_scaled_terms(z, ls, ll, P, sup=None):
+    """Plan sec. 50.18: GEMSS's structured spike-and-slab estimator (log-mean-exp over supports drawn afresh, the
+    same draw as RegressionTarget._prior_terms) with PER-DRAW spike and slab s.d. s = exp(ls), v = exp(ll), each (B,),
+    and the NORMALISED Gaussian density -1/2 (z/s)^2 - log s - 1/2 log 2 pi. gemss's -1/2 log s is a constant only
+    while s is fixed; with a learned or noise-scaled width it would bias the width.
+    Returns lp (B,); d lp / dz and its Hessian diagonal (B, p); and the gradient and Hessian of lp in (ls, ll):
+    g_s, g_l, H_ss, H_ll, H_sl (B,). Exact, including the variance over supports
+    (d^2 LSE = E[d^2 a] + Var[d a])."""
+    p, D = z.shape[-1], P.sparsity
+    if sup is None:
+        if P._all_supports is not None:
+            sup = torch.tensor(P._all_supports, dtype=torch.long, device=z.device)
+        else:
+            S = int(np.round(100 * P.sample_more_priors_coeff)) if P.sample_more_priors_coeff else 100
+            sup = torch.topk(torch.rand(S, p, device=z.device), k=D, dim=1).indices
+    m = torch.zeros(sup.shape[0], p, device=z.device, dtype=z.dtype)
+    m.scatter_(1, sup, 1.0)
+    s, v = ls.exp()[:, None], ll.exp()[:, None]
+    qs, qv = (z / s) ** 2, (z / v) ** 2
+    spike = -0.5 * qs - ls[:, None] - 0.5 * LOG2PI
+    slab = -0.5 * qv - ll[:, None] - 0.5 * LOG2PI
+    a = spike.sum(-1, keepdim=True) + (slab - spike) @ m.T              # (B, S)
+    lp = torch.logsumexp(a, -1) - math.log(sup.shape[0])
+    pi = torch.softmax(a, -1)
+    pj = pi @ m                                                         # P_w(j in S)
+    d1 = -z / v ** 2 + z / s ** 2
+    d2 = -1.0 / v ** 2 + 1.0 / s ** 2
+    gz = -z / s ** 2 + pj * d1
+    Hz = -1.0 / s ** 2 + pj * d2 + d1 ** 2 * pj * (1 - pj)
+    k, l = qs - 1.0, qv - 1.0                                           # d spike_j / d ls, d slab_j / d ll
+    Mk, Ml = k @ m.T, l @ m.T                                           # (B, S) sums over the support
+    Ek, El = (pi * Mk).sum(-1), (pi * Ml).sum(-1)
+    ck, cl = Mk - Ek[:, None], Ml - El[:, None]                         # centred (no cancellation in float32)
+    g_s = k.sum(-1) - Ek                                                # E sum_{j not in S} k_j
+    g_l = El
+    H_ss = -2.0 * (qs * (1 - pj)).sum(-1) + (pi * ck ** 2).sum(-1)
+    H_ll = -2.0 * (qv * pj).sum(-1) + (pi * cl ** 2).sum(-1)
+    H_sl = -(pi * ck * cl).sum(-1)
+    return lp, gz, Hz, g_s, g_l, H_ss, H_ll, H_sl
+
+
 # ----------------------------------------------------------------------------- targets
 class Target:
     """log p(y, z) up to a constant. ``logp`` is autograd-able; ``terms`` returns
@@ -240,7 +281,8 @@ class WeightFixRunner:
                  fp_every: int = 100, fp_draws: int = 64, fp_eta: float = 1.0, logit_clip: float = 80.0,
                  anneal: Optional[tuple] = None, tie: Optional[torch.Tensor] = None,
                  spike_path: Optional[tuple] = None, step_rule: str = "fixed", pow_iters0: int = 30,
-                 eb_student: Optional[Dict[str, Any]] = None, noise: Optional[Dict[str, Any]] = None):
+                 eb_student: Optional[Dict[str, Any]] = None, noise: Optional[Dict[str, Any]] = None,
+                 latent: Optional[Dict[str, Any]] = None):
         if estimator not in ESTIMATORS:
             raise ValueError(f"unknown estimator {estimator}")
         self.mix, self.target, self.est, self.sel = mix, target, estimator, sel
@@ -346,6 +388,122 @@ class WeightFixRunner:
             target.omega = 1.0 / v0
             self.noise_hist: List[tuple] = [(0, v0)]
 
+        # per-component latent noise and spike width (plan sec. 50.18): the noise variance sigma^2 (and, for width
+        # 'free', the spike s.d. s) become extra coordinates of the latent vector, u = log sigma^2 and w = log s, with
+        # a diagonal Gaussian factor in EVERY component, updated by the same natural-gradient step as the
+        # coefficients. Model: y ~ N(X z, sigma^2 I) (normalised), z ~ GEMSS's structured spike-and-slab estimator
+        # with the normalised density (sss_scaled_terms), u ~ N(u_prior), w ~ N(w_prior). Widths:
+        #   'fixed'  spike s.d. tau, slab s.d. var_slab: priors independent of the noise (Moran, Rockova & George
+        #            2019, doi:10.1214/19-BA1149)
+        #   'prop'   spike s.d. tau * sigma, slab s.d. var_slab * sigma (conjugate scaling: width proportional to
+        #            the noise; tau and var_slab are the widths at sigma = 1, GEMSS's unit noise)
+        #   'free'   spike s.d. s latent (started at tau), slab s.d. var_slab
+        # tau defaults to the prior's var_spike. Started at sigma^2 = noise_start (GEMSS's 1); sigma^2 kept in
+        # [noise_min, noise_max] = [1e-4, 1e4] (1e2 bound on latent r10, var y ~ 400), s in [1e-3, 10]. Regression, ngvi and
+        # GEMSS's sss estimator prior only. Each component can settle at its own noise and width.
+        self.lat = None
+        if latent:
+            P = sel.prior if sel is not None else None
+            if estimator != "ngvi" or not isinstance(target, RegressionTarget) or isinstance(target, LogisticTarget):
+                raise ValueError("latent: ngvi on a regression target only")
+            if not isinstance(P, StructuredSpikeAndSlabPrior) or getattr(P, "exact", False):
+                raise ValueError("latent: GEMSS's structured spike-and-slab estimator prior only")
+            if self.noise or self.eb or self.anneal or self.spike_path or self.tie is not None:
+                raise ValueError("latent: not combinable with noise / eb_student / anneal / spike_path / tie")
+            width = latent.get("width", "fixed")
+            if width not in ("fixed", "prop", "free"):
+                raise ValueError(f"latent: unknown width {width}")
+            tau = float(latent.get("tau", P.var_spike))
+            d = 2 if width == "free" else 1
+            th0 = [math.log(float(latent.get("noise_start", 1.0)))] + ([math.log(tau)] if width == "free" else [])
+            var0 = float(latent.get("var0", 0.1))
+            self.lat = dict(width=width, tau=tau, d=d, vl=float(P.var_slab),
+                            up=tuple(latent.get("u_prior", (0.0, 3.0))),
+                            wp=tuple(latent.get("w_prior", (math.log(0.1), 2.0))),
+                            lo=torch.tensor([math.log(float(latent.get("noise_min", 1e-4))), math.log(1e-3)][:d]),
+                            hi=torch.tensor([math.log(float(latent.get("noise_max", 1e4))), math.log(10.0)][:d]),
+                            every=int(latent.get("hist_every", 100)))
+            with torch.no_grad():
+                th = torch.tensor(th0, dtype=self.mu.dtype, device=self.mu.device)
+                self.mu = torch.cat([self.mu, th[None].expand(self.K, d)], 1)
+                self.prec = torch.cat([self.prec, torch.full((self.K, d), 1.0 / var0, dtype=self.prec.dtype,
+                                                             device=self.prec.device)], 1)
+            self.lat_hist: List[tuple] = []
+
+    def lat_state(self) -> Dict[str, Any]:
+        """Sec. 50.18: per-component posterior medians of sigma^2 and the spike s.d., s.d. of log sigma^2, weights."""
+        p, L = self.p, self.lat
+        u, su = self.mu[:, p], (1.0 / self.prec[:, p]).sqrt()
+        if L["width"] == "free":
+            s = self.mu[:, p + 1].exp()
+        elif L["width"] == "prop":
+            s = L["tau"] * (0.5 * u).exp()
+        else:
+            s = torch.full_like(u, L["tau"])
+        a = F.softmax(torch.cat([self.logit, self.logit.new_zeros(1)]), 0)
+        return dict(sigma2=u.exp().tolist(), sd_log_sigma2=su.tolist(), spike=s.tolist(), alpha=a.tolist())
+
+    def lat_terms(self, x, sup=None):
+        """Sec. 50.18: log p(y, z, u[, w]) of the extended latent x = (z, u[, w]) (B, p + d), its gradient and Hessian
+        diagonal, closed form. Also returns the coefficient prior's Hessian diagonal (for the 1/L bound)."""
+        p, L = self.p, self.lat
+        z, u = x[:, :p], x[:, p]
+        tg = self.target
+        om = torch.exp(-u)                                                   # per-draw likelihood weight 1 / sigma^2
+        if L["width"] == "prop":
+            ls, ll = math.log(L["tau"]) + 0.5 * u, math.log(L["vl"]) + 0.5 * u
+        else:
+            ls = x[:, p + 1] if L["width"] == "free" else torch.full_like(u, math.log(L["tau"]))
+            ll = torch.full_like(u, math.log(L["vl"]))
+        lpz, gz, Hz, g_s, g_l, H_ss, H_ll, H_sl = sss_scaled_terms(z, ls, ll, self.sel.prior, sup)
+        res = z @ tg.X.T - tg.y[None]
+        rss = (res ** 2).sum(-1)
+        N = tg.y.shape[0]
+        m0, s0 = L["up"]
+        lp = lpz - 0.5 * N * u - 0.5 * om * rss - 0.5 * N * LOG2PI - 0.5 * ((u - m0) / s0) ** 2
+        g_u = -0.5 * N + 0.5 * om * rss - (u - m0) / s0 ** 2
+        H_u = -0.5 * om * rss - 1.0 / s0 ** 2
+        if L["width"] == "prop":                                             # ls = log tau + u/2, ll = log v + u/2
+            g_u = g_u + 0.5 * (g_s + g_l)
+            H_u = H_u + 0.25 * (H_ss + 2.0 * H_sl + H_ll)
+        gth, Hth = [g_u], [H_u]
+        if L["width"] == "free":
+            w = x[:, p + 1]; wm, ws = L["wp"]
+            lp = lp - 0.5 * ((w - wm) / ws) ** 2
+            gth.append(g_s - (w - wm) / ws ** 2); Hth.append(H_ss - 1.0 / ws ** 2)
+        gp = torch.cat([gz - om[:, None] * (res @ tg.X), torch.stack(gth, 1)], 1)
+        Hp = torch.cat([Hz - om[:, None] * tg.colsq[None], torch.stack(Hth, 1)], 1)
+        return lp, gp, Hp, Hz
+
+    @torch.no_grad()
+    def _step_ngvi_latent(self):
+        """One ngvi step on the extended latent (z, u[, w]) of sec. 50.18 (see __init__)."""
+        K, n, p, L = self.K, self.strat_n, self.p, self.lat
+        d = L["d"]
+        la = F.log_softmax(torch.cat([self.logit, self.logit.new_zeros(1)]), 0)
+        var = 1.0 / self.prec
+        x = (self.mu[:, None, :] + torch.randn(K, n, p + d, device=var.device) * var.sqrt()[:, None, :]).reshape(K * n, p + d)
+        lq, gq, Hq, _ = logq_terms(x, self.mu, var, la)
+        lp, gp, Hp, Hz = self.lat_terms(x)
+        tg = self.target
+        h = (lq - lp).view(K, n).mean(1)
+        gc = (gq - gp).view(K, n, p + d).mean(1)
+        Hc = (Hq - Hp).view(K, n, p + d).mean(1)
+        # steps: coefficients by the 1/L rule with each component's E_q[1/sigma^2] in the likelihood bound; the
+        # latent scales by their own diagonal bound min(beta, prec / curvature) (diagonal q: separate blocks allowed)
+        om_k = torch.exp(-self.mu[:, p] + 0.5 / self.prec[:, p])[:, None]
+        tg.omega = om_k
+        b_z = self._inv_L((-Hz.view(K, n, p).mean(1)).clamp_min(0), self.prec[:, :p])
+        tg.omega = 1.0
+        curv = (-Hp[:, p:].view(K, n, d).mean(1)).clamp_min(1e-12)
+        b_th = torch.clamp(self.prec[:, p:] / curv, max=self.beta)
+        self._ngvi_update(Hc, gc, h[:-1] - h[-1], torch.cat([b_z.expand(K, p), b_th], 1))
+        self.mu[:, p:] = torch.maximum(torch.minimum(self.mu[:, p:], L["hi"].to(self.mu)), L["lo"].to(self.mu))
+        if (self.t + 1) % L["every"] == 0:
+            st = self.lat_state()
+            self.lat_hist.append((self.t + 1, st["sigma2"], st["spike"], st["alpha"]))
+        return float(-(la.exp() * h).sum())
+
     def noise_at(self, t: int) -> float:
         nz = self.noise
         return nz["end"] if t >= nz["T"] else float(nz["start"] * (nz["end"] / nz["start"]) ** (t / nz["T"]))
@@ -405,8 +563,8 @@ class WeightFixRunner:
         if self.est not in ("ngvi", "ngvi_mix", "ngvi_frozen", "ngvi_dec"):
             return
         with torch.no_grad():
-            self.mix.mu.copy_(self.mu)
-            v = 1.0 / self.prec
+            self.mix.mu.copy_(self.mu[:, :self.p])               # sec. 50.18: latent scales are not in the mixture
+            v = 1.0 / self.prec[:, :self.p]
             self.mix._log_var.copy_(torch.where(v > 20, v, torch.log(torch.expm1(v))))
             self.mix._log_alpha.copy_(self.logit)
 
@@ -470,6 +628,8 @@ class WeightFixRunner:
 
     @torch.no_grad()
     def _step_ngvi(self):
+        if self.lat is not None:
+            return self._step_ngvi_latent()
         K, n, p = self.K, self.strat_n, self.p
         la = F.log_softmax(torch.cat([self.logit, self.logit.new_zeros(1)]), 0)
         var = 1.0 / self.prec
@@ -506,12 +666,13 @@ class WeightFixRunner:
         self._ngvi_update(Hc, gc, h[:-1] - h[-1], b)
         return float(-(la.exp() * h).sum())
 
-    def _inv_L(self, D):
-        """Per-component step min(beta, 1 / L_k) (plan sec. 37), L_k by warm-started power iteration."""
-        si = self.prec.rsqrt()
+    def _inv_L(self, D, prec=None):
+        """Per-component step min(beta, 1 / L_k) (plan sec. 37), L_k by warm-started power iteration. prec: the
+        coefficient block's precision (sec. 50.18 passes it without the latent scales); default self.prec."""
+        si = (self.prec if prec is None else prec).rsqrt()
         M = lambda V: si * (self.target.curv_matvec(si * V) + D * (si * V))
         if self.pow_v is None:
-            V = torch.randn_like(self.prec); V = V / V.norm(dim=1, keepdim=True)
+            V = torch.randn_like(si); V = V / V.norm(dim=1, keepdim=True)
             for _ in range(self.pow_iters0 - 1):
                 W = M(V); V = W / W.norm(dim=1, keepdim=True).clamp_min(1e-30)
         else:
@@ -698,6 +859,16 @@ class WeightFixGEMSSWrapper(MechanismGEMSSWrapper):
             self.elbo_ = float(sel.elbo(z_eval).item())
         self.eb_hist_ = list(getattr(runner, "eb_hist", []))
         self.noise_hist_ = list(getattr(runner, "noise_hist", []))
+        self.latent_ = runner.lat_state() if getattr(runner, "lat", None) else None     # sec. 50.18
+        self.latent_hist_ = list(getattr(runner, "lat_hist", []))
+        if self.latent_ is not None:                       # its objective is already the normalised model's ELBO
+            self.elbo_model_ = float(np.mean(elbo_hist[-100:]))
+            self.mu_ = sel.mixture.mu.detach().cpu().numpy()
+            self.var_ = sel.mixture.get_variance().detach().cpu().numpy()
+            self.alpha_ = np.asarray(self.latent_["alpha"])
+            D = self.sparsity
+            return {f"component_{k}": {"support": np.argsort(np.abs(self.mu_[k]))[::-1][:D].tolist()}
+                    for k in range(self.n_components)}
         # the run's objective under the fitted model (likelihood weight omega = 1 / sigma^2), mean of the last 100
         # steps, plus the Gaussian normaliser N/2 log omega so that runs with different sigma^2 compare
         om = float(getattr(runner.target, "omega", 1.0))

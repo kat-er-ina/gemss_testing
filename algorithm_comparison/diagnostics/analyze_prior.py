@@ -352,6 +352,91 @@ def dconfirm(pdir, *_):
               f"{'supports 0.03 as default' if better and not worse else 'default stays open'}")
 
 
+def _lat_list(v):
+    return [float(t) for t in str(v).split(";")] if isinstance(v, str) and v else []
+
+
+def _sup_list(v):
+    return [set(map(int, t.split(","))) for t in str(v).split(";") if t]
+
+
+def dlatent(pdir, *_):
+    """Sec. 50.18: noise (and spike width) as per-component latents (J_<design>_<width>_<tau>.csv) vs unit-noise F3J
+    at spike 0.03 and 0.1 (C_<design>_mc_*.csv), seeds 1-25, same data. Readings fixed in sec. 50.18 before the run:
+    an arm FAILS a design if it is worse than the better unit-noise spike (chosen per design and metric by mean) by
+    more than 0.02 with the paired 95 % CI excluding 0 (mean < -0.02 and upper bound < 0, the sec. 50.16 rule), on
+    planted recovery or union-F1; it PASSES if it fails no design. Side readings: the noise each component settles at
+    (components on a planted solution vs that solution's OLS residual variance) and, for 'free', the width from the
+    two starts."""
+    DES = ["distinct", "latr5", "latr10", "equicorr", "latr2p1000"]
+    M = ["planted_recovery", "union_f1"]
+    fails, better, seen = {}, {}, []
+    for dz in DES:
+        base = {s: load(pdir, f"C_{dz}_mc_{s}.csv").set_index("seed") for s in ("0.03", "0.1")}
+        arms = {os.path.basename(f)[len(f"J_{dz}_"):-4]: pd.read_csv(f).set_index("seed")
+                for f in sorted(glob.glob(os.path.join(pdir, f"J_{dz}_*.csv"))) if os.path.getsize(f) > 0}
+        if not arms:
+            continue
+        seeds = base["0.1"].index
+        best = {m: max(base, key=lambda s: base[s][m].mean()) for m in M}
+        print(f"\n==== {dz}: better unit-noise spike: recovery {best['planted_recovery']}, union-F1 {best['union_f1']}")
+        rows = [dict(arm=f"unit/{s}", **base[s][["n_planted_found"] + M].mean().round(3).to_dict()) for s in base]
+        for a, r in arms.items():
+            rows.append(dict(arm=a, seeds=len(r), **r[["n_planted_found"] + M].mean().round(3).to_dict()))
+        print(pd.DataFrame(rows).to_string(index=False))
+        print("  paired arm - better unit spike, mean [95 % CI] wins/25: recovery | union-F1 ; noise and width")
+        for a, r in arms.items():
+            if not r.index.equals(seeds) or r[M].isna().any().any():
+                print(f"    {a:11s} incomplete ({len(r)} seeds), left out"); continue
+            seen.append(a)
+            out, fl, bt = [], False, False
+            for m in M:
+                dd = r[m] - base[best[m]][m]
+                mm, lo, hi = _ci(dd)
+                fl |= (hi < 0 and mm < -0.02); bt |= lo > 0
+                out.append(f"{mm:+.3f} [{lo:+.3f},{hi:+.3f}] {int((dd > 0).sum()):2d}")
+            fails[(a, dz)], better[(a, dz)] = fl, bt
+            # noise: weighted median sigma^2_k / mean oracle per seed; components on a planted solution (Jaccard >= 0.8)
+            # vs that solution's OLS residual variance; spike s.d. weighted median
+            wm, on, sp = [], [], []
+            for _, q in r.iterrows():
+                s2, al, spk = map(np.asarray, (_lat_list(q.lat_sigma2), _lat_list(q.lat_alpha), _lat_list(q.lat_spike)))
+                al = al[:len(s2)]
+                o = np.asarray(_lat_list(q.oracle_each))
+                srt = np.argsort(s2); cw = np.cumsum(al[srt]) / al.sum()
+                wm.append(s2[srt][np.searchsorted(cw, 0.5)] / o.mean())
+                srt2 = np.argsort(spk); cw2 = np.cumsum(al[srt2]) / al.sum(); sp.append(spk[srt2][np.searchsorted(cw2, 0.5)])
+                pl = _sup_list(q.planted) if "planted" in q and isinstance(q.planted, str) else []
+                for k, sup in enumerate(_sup_list(q.raw_supports)):
+                    js = [len(sup & b) / len(sup | b) for b in pl]
+                    if js and max(js) >= 0.8:
+                        on.append(s2[k] / o[int(np.argmax(js))])
+            onm = f"{np.median(on):.2f} (n {len(on)})" if on else "none"
+            print(f"    {a:11s} {out[0]}  |  {out[1]}  {'FAIL' if fl else ('better' if bt else 'level')}"
+                  f"   sigma2/oracle: weighted median {np.median(wm):.2f}, planted components {onm}; spike {np.median(sp):.3g}")
+        # the noise effect at a fixed width: fixed/tau - unit/tau
+        for s in ("0.03", "0.1"):
+            a = f"fixed_{s}"
+            if a in arms and arms[a].index.equals(seeds):
+                (mr, lr, hr), (mu, lu, hu) = (_ci(arms[a][m] - base[s][m]) for m in M)
+                print(f"  noise learned vs unit at spike {s}: recovery {mr:+.3f} [{lr:+.3f},{hr:+.3f}]  "
+                      f"union-F1 {mu:+.3f} [{lu:+.3f},{hu:+.3f}]")
+        if "free_0.03" in arms and "free_0.1" in arms:
+            def ws(r):
+                return r.apply(lambda q: np.average(np.log(_lat_list(q.lat_spike)),
+                                                    weights=_lat_list(q.lat_alpha)[:len(_lat_list(q.lat_spike))]), axis=1)
+            a3, a1 = ws(arms["free_0.03"]), ws(arms["free_0.1"])
+            print(f"  free width (weighted geometric mean): start 0.03 -> {np.exp(a3.median()):.3g}, start 0.1 -> "
+                  f"{np.exp(a1.median()):.3g}; median |log ratio| between starts {float((a3 - a1).abs().median()):.2f}")
+    print("\n==== readings (sec. 50.18)")
+    for a in sorted(set(seen)):
+        f = [dz for (b, dz), v in fails.items() if b == a and v]
+        bt = [dz for (b, dz), v in better.items() if b == a and v]
+        n = sum(1 for (b, _) in fails if b == a)
+        print(f"  {a:11s} designs {n}: fails {f or 'none'}; better on {bt or 'none'} -> "
+              f"{'PASS' if not f and n == len(DES) else ('fails' if f else 'incomplete')}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent}[mode](sys.argv[1], sys.argv[2], sys.argv[3])

@@ -124,6 +124,8 @@ def fit_arm(X, y, task, arm, D, seed, K, m, n_iter=None, spec=None):
     o = dict(opts, step_rule="invL", **eb_opts(spec))
     if getattr(spec, "noise_opts", None):                  # sec. 50.8: noise variance (fixed oracle or EB)
         o["noise"] = spec.noise_opts
+    if getattr(spec, "latent_opts", None):                 # sec. 50.18: per-component latent noise (and width)
+        o["latent"] = spec.latent_opts
     w = WeightFixGEMSSWrapper(task, est, n_components=K, sparsity=D, estimator_opts=o, exact_sss=exact,
                               init_mu=getattr(spec, "init_mu", None), **hp)
     LAST_WRAPPER = w

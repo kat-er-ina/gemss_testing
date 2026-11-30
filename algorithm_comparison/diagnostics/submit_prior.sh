@@ -27,7 +27,10 @@
 #       the C jobs); one job per method at p 200, GEMSSjoint / ENS in 5 chunks of 5 seeds at p 1000
 #   GB  sec. 50.12 BB-SSL: one job per seed, 23 h (a single fit at lambda0 = 5 takes > 13 min on this design, so the
 #       first 5-seed chunks of G would have hit 12 h; they were cancelled before any fit finished)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H   (submits only). Results: ~/amvi_compare/results/prior/
+#   J   sec. 50.18 noise (and spike width) as per-component latents (user 2026-11-30: "build and test"): the five
+#       regression designs of the regime map x {fixed, prop, free} x spike {0.03, 0.1}, seeds 1-25 (prior_rq1.py
+#       --latent, sss estimator, F3J); the unit-noise partners are the C_*_mc_0.03 / C_*_mc_0.1 jobs (same data)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -190,5 +193,15 @@ I)
   t=I_distinct_BBSSL   # distinct only, at its setting chosen on seeds 1-25 (sec. 50.13)
   sub $t 6:00:00 "$RHDR; $TC --structure distinct --method BBSSL --hp \"{'l0': 10, 'l1': 0.5}\" --seeds $S2 --out $R/$t.csv" ;;
 *) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I"; exit 1 ;;
+J)
+  RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --seeds $(seq -s ' ' 1 25)"
+  for design in "distinct|--generator distinct" "latr5|--generator latent --rank 5" "latr10|--generator latent --rank 10" \
+                "equicorr|--generator equicorr" "latr2p1000|--generator latent --p 1000"; do
+    dn=${design%%|*}; dargs=${design#*|}
+    tl=2:00:00; [ $dn = latr2p1000 ] && tl=6:00:00
+    for w in fixed prop free; do for s in 0.03 0.1; do
+      t=J_${dn}_${w}_${s}; sub $t $tl "$HDR; $RQ $dargs --var-spike $s --latent $w --out $R/$t.csv"
+    done; done
+  done ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"
