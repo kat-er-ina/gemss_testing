@@ -30,7 +30,11 @@
 #   J   sec. 50.18 noise (and spike width) as per-component latents (user 2026-11-30: "build and test"): the five
 #       regression designs of the regime map x {fixed, prop, free} x spike {0.03, 0.1}, seeds 1-25 (prior_rq1.py
 #       --latent, sss estimator, F3J); the unit-noise partners are the C_*_mc_0.03 / C_*_mc_0.1 jobs (same data)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J   (submits only). Results: ~/amvi_compare/results/prior/
+#   K   sec. 50.20 the default decided by data (user 2026-11-30: "go"): F3J candidates (unit noise at spike 0.03 / 0.1,
+#       width proportional to the learned noise at tau 0.03) on fresh seeds 26-50, the five regime-map designs plus the
+#       paper's RQ1 design (latent r2, p 200); the published code at spike 0.1 / 0.03 on RQ1 (seeds 1-25 to choose K,
+#       26-50 to evaluate). The published code's fresh-seed runs on the five designs are the I jobs.
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -202,6 +206,22 @@ J)
       t=J_${dn}_${w}_${s}; sub $t $tl "$HDR; $RQ $dargs --var-spike $s --latent $w --out $R/$t.csv"
     done; done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J"; exit 1 ;;
+K)
+  RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --seeds $(seq -s ' ' 26 50)"
+  for design in "distinct|--generator distinct" "latr5|--generator latent --rank 5" "latr10|--generator latent --rank 10" \
+                "equicorr|--generator equicorr" "latr2p1000|--generator latent --p 1000" "rq1|--generator latent"; do
+    dn=${design%%|*}; dargs=${design#*|}
+    tl=2:00:00; [ $dn = latr2p1000 ] && tl=6:00:00
+    for spec in "unit03|--var-spike 0.03" "unit10|--var-spike 0.1" "prop03|--var-spike 0.03 --latent prop"; do
+      t=K_${dn}_${spec%%|*}; sub $t $tl "$HDR; $RQ $dargs ${spec#*|} --out $R/$t.csv"
+    done
+  done
+  TC="../.venv/bin/python diagnostics/tuned_compare.py --torchseed --structure latent --method GEMSSjoint"
+  S1=$(seq -s ' ' 1 25); S2=$(seq -s ' ' 26 50)
+  t=K_rq1_GEMSS10_sel; sub $t 8:00:00 "$HDR; $TC --seeds $S1 --out $R/$t.csv"
+  t=K_rq1_GEMSS10;     sub $t 8:00:00 "$HDR; $TC --seeds $S2 --out $R/$t.csv"
+  t=K_rq1_GEMSS03_sel; sub $t 8:00:00 "$HDR; $TC --var-spike 0.03 --seeds $S1 --out $R/$t.csv"
+  t=K_rq1_GEMSS03;     sub $t 8:00:00 "$HDR; $TC --var-spike 0.03 --seeds $S2 --out $R/$t.csv" ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

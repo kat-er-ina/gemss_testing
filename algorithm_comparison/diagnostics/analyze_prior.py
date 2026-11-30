@@ -1,6 +1,6 @@
 """Plan sec. 50: the prior as a design choice — semi-synthetic screen (F3J, full-data fits, D in {S, 10}).
 
-Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag]
+Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide]
   pilot   Student-t pilot (T_*.csv; diabetes X, S 1/3/5, replicates 1-10) vs the sss estimator (sec. 46 S_* rows) and
           the exact sss (sec. 47 X32_* rows) on the same replicates; applies the reading fixed in sec. 50.
   stage1  stage 1a (P_*.csv, Student-t grid PT_*.csv) plus the two spike-0.1 sss variants from secs. 46-47.
@@ -437,6 +437,89 @@ def dlatent(pdir, *_):
               f"{'PASS' if not f and n == len(DES) else ('fails' if f else 'incomplete')}")
 
 
+DEC_DES = ["distinct", "latr5", "latr10", "equicorr", "latr2p1000", "rq1"]
+DEC_F3J = {"unit03": "F3J-0.03", "unit10": "F3J-0.1", "prop03": "F3J-prop0.03"}
+
+
+def decide_candidates(pdir):
+    """Sec. 50.20: evaluation rows (seeds 26-50) of the five candidate defaults per design, as {design: {cand: frame
+    indexed by seed}}. Published code (GEMSSjoint) at spike 0.1 / 0.03: K chosen on seeds 1-25 by mean planted
+    recovery among settings complete on every seed (G_/H_/I_/K_rq1_GEMSS* files, as sec. 50.16). F3J: K_<design>_*."""
+    pub = pd.concat([load(pdir, g) for g in ("G_*.csv", "H_*.csv", "I_*.csv", "K_rq1_GEMSS*.csv")], ignore_index=True)
+    pub = pub[pub.method == "GEMSSjoint"].copy()
+    pub["design"] = _design(pub)
+    pub.loc[pub.design == "latr2", "design"] = "rq1"
+    ov = pub.gemss_overrides.fillna("").astype(str)
+    pub["arm"] = np.where(ov.str.contains("var_spike=0.03"), "GEMSS-0.03", "GEMSS-0.1")
+    out, chosen = {d: {} for d in DEC_DES}, {}
+    for (dz, arm), x in pub.groupby(["design", "arm"]):
+        if dz not in out:
+            continue
+        sel, ev = x[x.seed <= 25], x[x.seed >= 26]
+        g = complete_grid(sel.assign(method=arm), ["planted_recovery", "union_f1"])
+        if not len(g):
+            continue
+        hp = g.loc[arm].planted_recovery.idxmax()
+        chosen[(dz, arm)] = hp
+        out[dz][arm] = ev[ev.hp == hp].drop_duplicates("seed").set_index("seed").sort_index()
+    for dz in DEC_DES:
+        for tag, cand in DEC_F3J.items():
+            f = os.path.join(pdir, f"K_{dz}_{tag}.csv")
+            if os.path.exists(f) and os.path.getsize(f) > 0:
+                out[dz][cand] = pd.read_csv(f).set_index("seed").sort_index()
+    return out, chosen
+
+
+def ddecide(pdir, *_):
+    """Sec. 50.20: the default decided by data, rule fixed before the run. Per design and metric (planted recovery,
+    union-F1) every candidate's deficit = mean of the paired difference (design's best candidate - candidate) over
+    seeds 26-50. Worst case = the largest deficit over designs and metrics. The default is the candidate with the
+    smallest worst case; among all candidates whose worst case is within 0.02 of that minimum, the one with the
+    shortest mean fit time wins. A candidate incomplete on any design (not all 25 seeds) is excluded. Flag (not a
+    selector): designs where the default is worse than the best by > 0.02 with the paired 95 % CI excluding 0."""
+    M = ["planted_recovery", "union_f1"]
+    C, chosen = decide_candidates(pdir)
+    seeds = list(range(26, 51))
+    cands = sorted({c for d in C.values() for c in d})
+    complete = [c for c in cands if all(c in C[d] and list(C[d][c].index) == seeds and C[d][c][M].notna().all().all()
+                                        for d in DEC_DES)]
+    for c in cands:
+        if c not in complete:
+            miss = [d for d in DEC_DES if c not in C[d] or list(C[d][c].index) != seeds or C[d][c][M].isna().any().any()]
+            print(f"  EXCLUDED (incomplete): {c} on {miss}")
+    print("  published code, K chosen on seeds 1-25: " + ", ".join(f"{d}/{a}: {h}" for (d, a), h in sorted(chosen.items())))
+    deficit, flag, secs = {c: [] for c in complete}, {c: [] for c in complete}, {}
+    for dz in DEC_DES:
+        print(f"\n==== {dz} (seeds 26-50)")
+        rows = [dict(candidate=c, **C[dz][c][["n_planted_found"] + M].mean().round(3).to_dict(),
+                     fit_s=round(float(C[dz][c].fit_seconds.mean()), 1)) for c in complete]
+        print(pd.DataFrame(rows).to_string(index=False))
+        for m in M:
+            best = max(complete, key=lambda c: C[dz][c][m].mean())
+            for c in complete:
+                d = C[dz][best][m] - C[dz][c][m]
+                mm, lo, hi = _ci(d) if c != best else (0.0, 0.0, 0.0)
+                deficit[c].append((mm, dz, m))
+                if mm > 0.02 and lo > 0:
+                    flag[c].append(f"{dz} {m} {mm:.3f} [{lo:.3f},{hi:.3f}]")
+            print(f"  best on {m}: {best}; deficits " + ", ".join(f"{c} {deficit[c][-1][0]:.3f}" for c in complete))
+    for c in complete:
+        secs[c] = float(np.mean([C[d][c].fit_seconds.mean() for d in DEC_DES]))
+    worst = {c: max(deficit[c]) for c in complete}
+    print("\n==== decision (sec. 50.20)")
+    for c in sorted(complete, key=lambda c: worst[c][0]):
+        w = worst[c]
+        print(f"  {c:13s} worst-case deficit {w[0]:.3f} ({w[1]}, {w[2]}); mean fit {secs[c]:.1f} s; "
+              f"> 0.02 with CI excluding 0: {flag[c] or 'none'}")
+    if complete:
+        wmin = min(worst[c][0] for c in complete)
+        near = [c for c in complete if worst[c][0] <= wmin + 0.02]
+        win = min(near, key=lambda c: secs[c])
+        print(f"  within 0.02 of the smallest worst case ({wmin:.3f}): {near}")
+        print(f"  -> DEFAULT: {win}" + (" (fit-time tie-break)" if len(near) > 1 else "") +
+              (f"; flag: {flag[win]}" if flag[win] else "; no flag"))
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
