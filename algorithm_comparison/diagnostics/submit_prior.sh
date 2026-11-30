@@ -192,7 +192,6 @@ I)
   done
   t=I_distinct_BBSSL   # distinct only, at its setting chosen on seeds 1-25 (sec. 50.13)
   sub $t 6:00:00 "$RHDR; $TC --structure distinct --method BBSSL --hp \"{'l0': 10, 'l1': 0.5}\" --seeds $S2 --out $R/$t.csv" ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I"; exit 1 ;;
 J)
   RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --seeds $(seq -s ' ' 1 25)"
   for design in "distinct|--generator distinct" "latr5|--generator latent --rank 5" "latr10|--generator latent --rank 10" \
@@ -203,5 +202,6 @@ J)
       t=J_${dn}_${w}_${s}; sub $t $tl "$HDR; $RQ $dargs --var-spike $s --latent $w --out $R/$t.csv"
     done; done
   done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"
