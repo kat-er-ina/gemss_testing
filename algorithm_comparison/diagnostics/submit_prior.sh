@@ -36,6 +36,9 @@ L=$BASE/logs/prior
 mkdir -p $R $L
 IDS=$L/jobids.txt
 HDR="echo host=\$(hostname); cd $G; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; unset PYTHONPATH"
+RHDR="$HDR; . /etc/profile >/dev/null 2>&1; type module >/dev/null 2>&1 || . /opt/ohpc/admin/lmod/lmod/init/bash; \
+export MODULEPATH=/opt/ohpc/pub/modulefiles; module load R/4.2.1-foss-2022a; export R_LIBS_USER=\$HOME/R/bbssl_lib; \
+command -v Rscript || exit 3; unset PYTHONPATH"
 PY="../.venv/bin/python diagnostics/d_select.py semi --no-cv --arm F3J"
 
 sub() {  # sub NAME TIME CMD
@@ -124,9 +127,6 @@ F)
     done
   done ;;
 G)
-  RHDR="$HDR; . /etc/profile >/dev/null 2>&1; type module >/dev/null 2>&1 || . /opt/ohpc/admin/lmod/lmod/init/bash; \
-export MODULEPATH=/opt/ohpc/pub/modulefiles; module load R/4.2.1-foss-2022a; export R_LIBS_USER=\$HOME/R/bbssl_lib; \
-command -v Rscript || exit 3; unset PYTHONPATH"
   TC="../.venv/bin/python diagnostics/tuned_compare.py --structure distinct --torchseed"
   for meth in ALFESE MASK ENUM; do
     t=G_${meth}; sub $t 3:00:00 "$HDR; $TC --method $meth --seeds $(seq -s ' ' 1 25) --out $R/$t.csv"
@@ -138,9 +138,6 @@ command -v Rscript || exit 3; unset PYTHONPATH"
     done
   done ;;
 GB)
-  RHDR="$HDR; . /etc/profile >/dev/null 2>&1; type module >/dev/null 2>&1 || . /opt/ohpc/admin/lmod/lmod/init/bash; \
-export MODULEPATH=/opt/ohpc/pub/modulefiles; module load R/4.2.1-foss-2022a; export R_LIBS_USER=\$HOME/R/bbssl_lib; \
-command -v Rscript || exit 3; unset PYTHONPATH"
   TC="../.venv/bin/python diagnostics/tuned_compare.py --structure distinct --torchseed"
   for s in $(seq 1 25); do
     t=G_BBSSL_s$s; sub $t 23:00:00 "$RHDR; $TC --method BBSSL --seeds $s --out $R/$t.csv"
@@ -163,6 +160,35 @@ H)
       fi
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H"; exit 1 ;;
+I)
+  # plan sec. 50.16: confirmatory regime map. Fresh seeds 26-50 for every method (full grids; the analysis uses the
+  # settings chosen on seeds 1-25 in sec. 50.13/50.15); GEMSS at spike 0.03 also on seeds 1-25 to choose its K.
+  TC="../.venv/bin/python diagnostics/tuned_compare.py --torchseed"
+  S1=$(seq -s ' ' 1 25); S2=$(seq -s ' ' 26 50); S12=$(seq -s ' ' 1 50)
+  for design in "distinct|--structure distinct" "latr5|--structure latent --rank 5" \
+                "latr10|--structure latent --rank 10" "equicorr|--structure equicorr" \
+                "latr2p1000|--structure latent --p 1000"; do
+    dn=${design%%|*}; dargs=${design#*|}
+    for meth in ALFESE MASK ENUM; do
+      t=I_${dn}_${meth}; tl=3:00:00; [ $dn = latr2p1000 ] && tl=6:00:00
+      sub $t $tl "$HDR; $TC $dargs --method $meth --seeds $S2 --out $R/$t.csv"
+    done
+    if [ $dn = latr2p1000 ]; then
+      for c in 1 2 3 4 5; do
+        t=I_${dn}_ENS_c$c
+        sub $t 12:00:00 "$HDR; $TC $dargs --method ENS --seeds $(seq -s ' ' $((21+5*c)) $((25+5*c))) --out $R/$t.csv"
+      done
+      t=I_${dn}_GEMSS10; sub $t 8:00:00 "$HDR; $TC $dargs --method GEMSSjoint --seeds $S2 --out $R/$t.csv"
+      t=I_${dn}_GEMSS03_sel; sub $t 8:00:00 "$HDR; $TC $dargs --method GEMSSjoint --var-spike 0.03 --seeds $S1 --out $R/$t.csv"
+      t=I_${dn}_GEMSS03; sub $t 8:00:00 "$HDR; $TC $dargs --method GEMSSjoint --var-spike 0.03 --seeds $S2 --out $R/$t.csv"
+    else
+      t=I_${dn}_ENS; sub $t 4:00:00 "$HDR; $TC $dargs --method ENS --seeds $S2 --out $R/$t.csv"
+      t=I_${dn}_GEMSS10; sub $t 6:00:00 "$HDR; $TC $dargs --method GEMSSjoint --seeds $S2 --out $R/$t.csv"
+      t=I_${dn}_GEMSS03; sub $t 8:00:00 "$HDR; $TC $dargs --method GEMSSjoint --var-spike 0.03 --seeds $S12 --out $R/$t.csv"
+    fi
+  done
+  t=I_distinct_BBSSL   # distinct only, at its setting chosen on seeds 1-25 (sec. 50.13)
+  sub $t 6:00:00 "$RHDR; $TC --structure distinct --method BBSSL --hp \"{'l0': 10, 'l1': 0.5}\" --seeds $S2 --out $R/$t.csv" ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

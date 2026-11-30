@@ -270,6 +270,88 @@ def dmap(pdir, *_):
                   f" {r.loc[b, 'union_f1']:.3f}")
 
 
+def _design(d):
+    return np.where(d.structure == "distinct", "distinct",
+                    np.where(d.structure == "equicorr", "equicorr",
+                             "latr" + d.latent_rank.astype(str) + np.where(d.p > 200, "p" + d.p.astype(str), "")))
+
+
+def _ci(x):
+    x = np.asarray(x, float); m = x.mean(); h = stats.t.ppf(0.975, len(x) - 1) * x.std(ddof=1) / np.sqrt(len(x))
+    return m, m - h, m + h
+
+
+def dconfirm(pdir, *_):
+    """Sec. 50.16: confirmatory regime map. Every method's grid setting is chosen on seeds 1-25 (best seed-mean planted
+    recovery among settings valid on every seed: G_*/H_* for the baselines and GEMSS at the shipped spike 0.1,
+    I_*_GEMSS03 seeds 1-25 for GEMSS at spike 0.03) and evaluated on fresh seeds 26-50 (I_*). Readings fixed in
+    sec. 50.16 before the results: the sec. 50.14 rule against GEMSS at spike 0.03 (primary) and at 0.1
+    (replication of sec. 50.15), and the paired difference spike 0.03 - 0.1."""
+    old = pd.concat([load(pdir, "G_*.csv"), load(pdir, "H_*.csv")], ignore_index=True)
+    new = load(pdir, "I_*.csv")
+    for x in (old, new):
+        x["design"] = _design(x)
+        ov = x.gemss_overrides.fillna("").astype(str)
+        x["arm"] = np.where(x.method != "GEMSSjoint", x.method,
+                            np.where(ov.str.contains("var_spike=0.03"), "GEMSS03", "GEMSS10"))
+    S = pd.concat([old[old.seed <= 25], new[(new.seed <= 25) & (new.arm == "GEMSS03")]], ignore_index=True)
+    E = new[new.seed >= 26]
+    M = ["n_planted_found", "planted_recovery", "union_f1", "dissim"]
+    verdicts = {}
+    for dz in sorted(E.design.unique()):
+        s, e = S[S.design == dz], E[E.design == dz]
+        print(f"\n==== {dz}: evaluation rows per arm {e.groupby('arm').size().to_dict()}, seeds {e.seed.nunique()}")
+        g = complete_grid(s.assign(method=s.arm), M)
+        chosen = {a: g.loc[a].planted_recovery.idxmax() for a in g.index.get_level_values(0).unique()}
+        ev = {}
+        rows = []
+        for a, hp in chosen.items():
+            r = e[(e.arm == a) & (e.hp == hp)].set_index("seed")
+            if r.planted_recovery.notna().sum() < e.seed.nunique():
+                print(f"  {a}: setting {hp} incomplete on the evaluation seeds ({len(r)} rows), left out")
+                continue
+            ev[a] = r
+            alt = e[e.arm == a].groupby("hp").planted_recovery.mean()
+            rows.append(dict(arm=a, chosen_on_1_25=hp, **r[M].mean().round(3).to_dict(),
+                             best_on_26_50=alt.idxmax() if len(alt) else ""))
+        print(pd.DataFrame(rows).sort_values("planted_recovery", ascending=False).to_string(index=False))
+        for ref in ("GEMSS03", "GEMSS10"):
+            if ref not in ev:
+                continue
+            print(f"  paired vs {ref}: arm - {ref}, mean [95 % CI] wins/25: recovery | union-F1")
+            lead, lose = True, False
+            for a, r in ev.items():
+                if a.startswith("GEMSS"):
+                    continue
+                dr, du = (r.planted_recovery - ev[ref].planted_recovery), (r.union_f1 - ev[ref].union_f1)
+                (mr, lr, hr), (mu, lu, hu) = _ci(dr), _ci(du)
+                lead &= hu < 0
+                lose |= (lr > 0) or (lu > 0)
+                print(f"    {a:7s} {mr:+.3f} [{lr:+.3f},{hr:+.3f}] {int((dr > 0).sum()):2d}  |  "
+                      f"{mu:+.3f} [{lu:+.3f},{hu:+.3f}] {int((du > 0).sum()):2d}")
+            verdicts[(dz, ref)] = "LOSES" if lose else ("LEADS" if lead else "level")
+            print(f"  -> {ref} {verdicts[(dz, ref)]}")
+        if "GEMSS03" in ev and "GEMSS10" in ev:
+            dr = ev["GEMSS03"].planted_recovery - ev["GEMSS10"].planted_recovery
+            du = ev["GEMSS03"].union_f1 - ev["GEMSS10"].union_f1
+            (mr, lr, hr), (mu, lu, hu) = _ci(dr), _ci(du)
+            verdicts[(dz, "03-10")] = (lr, hr, lu, hu, mr, mu)
+            print(f"  spike 0.03 - 0.1: recovery {mr:+.3f} [{lr:+.3f},{hr:+.3f}]  union-F1 {mu:+.3f} [{lu:+.3f},{hu:+.3f}]")
+    print("\n==== readings (sec. 50.16)")
+    for ref in ("GEMSS03", "GEMSS10"):
+        print(f"  {ref}: " + ", ".join(f"{dz} {v}" for (dz, r), v in verdicts.items() if r == ref))
+    v3 = {dz: v for (dz, r), v in verdicts.items() if r == "GEMSS03"}
+    if v3:
+        ok = all(v3.get(dz) == "LEADS" for dz in ("equicorr", "latr5", "latr10")) and v3.get("latr2p1000") != "LOSES"
+        print(f"  spike-0.03 map confirmed (equicorr, latr5, latr10 lead; p 1000 not lost): {'YES' if ok else 'NO'}")
+    d = {dz: v for (dz, r), v in verdicts.items() if r == "03-10"}
+    if d:
+        worse = [dz for dz, (lr, hr, lu, hu, mr, mu) in d.items() if (hr < 0 and mr < -0.02) or (hu < 0 and mu < -0.02)]
+        better = [dz for dz, (lr, hr, lu, hu, mr, mu) in d.items() if lr > 0 or lu > 0]
+        print(f"  spike 0.03 vs 0.1: better on {better or 'none'}; worse by > 0.02 on {worse or 'none'} -> "
+              f"{'supports 0.03 as default' if better and not worse else 'default stays open'}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm}[mode](sys.argv[1], sys.argv[2], sys.argv[3])

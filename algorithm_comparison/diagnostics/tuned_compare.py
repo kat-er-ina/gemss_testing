@@ -216,6 +216,9 @@ def main():
                     help="generator latent_rank (R4 identifiability sweep); 2 = RQ1")
     ap.add_argument("--var-spike", dest="var_spike", type=float, default=None,
                     help="override GEMSS spike s.d. (R3); default GEMSS_HP value")
+    ap.add_argument("--hp", default=None,
+                    help="plan sec. 50.16: run only this grid setting, given exactly as the CSV 'hp' column prints it "
+                         "(str of the dict, e.g. \"{'l0': 10, 'l1': 0.5}\"); default: the whole grid")
     ap.add_argument("--n-iter", dest="n_iter", type=int, default=None,
                     help="override GEMSS optimisation steps (R2); default GEMSS_HP value")
     ap.add_argument("--dump-dir", dest="dump_dir", default=None,
@@ -240,6 +243,8 @@ def main():
     if args.dump_dir:
         os.makedirs(args.dump_dir, exist_ok=True)
 
+    if args.hp is not None and args.hp not in {str(h) for h in grid(args.method)}:
+        raise SystemExit(f"--hp {args.hp!r} is not in the {args.method} grid: {[str(h) for h in grid(args.method)]}")
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
 
     def _dissim(sols):
@@ -291,6 +296,8 @@ def main():
         c_raw = 1.0 if args.lik_scale is None else args.lik_scale * sd_clean
         Xf, yf = (X, y) if args.lik_scale is None else (X / c_raw, y / c_raw)
         for hp in grid(args.method):
+            if args.hp is not None and str(hp) != args.hp:
+                continue
             if args.torchseed:
                 import torch; torch.manual_seed(seed)
             meta = {}                         # GEMSS fit fills elbo / n_iter here
