@@ -200,7 +200,7 @@ def baselines(pdir, *_):
     M = ["n_planted_found", "n_planted_found50", "planted_recovery", "sol_recovered_08", "union_f1", "dissim",
          "fit_seconds"]
     print("rows per method:", d.groupby("method").size().to_dict(), " seeds:", d.seed.nunique())
-    g = d.groupby(["method", "hp"])[M].mean().dropna(subset=["planted_recovery", "union_f1"])
+    g = complete_grid(d, M)
     missing = sorted(set(d.method) - set(g.index.get_level_values(0)))
     if missing:
         print("no valid results for:", missing)
@@ -222,6 +222,18 @@ def baselines(pdir, *_):
               f"{'RECOVERS' if r.n_planted_found >= 1.0 else 'does not recover'}")
 
 
+def complete_grid(x, M):
+    """Seed-means per (method, hp), keeping only settings with valid planted recovery and union-F1 on every seed of x
+    (sec. 50.15: BB-SSL l0 5 / l1 0.5 was OOM-killed on 22/25 seeds; its 3-seed mean must not win the selection, and
+    the paired comparisons need all seeds). Excluded settings are printed."""
+    ok = x.dropna(subset=["planted_recovery", "union_f1"]).groupby(["method", "hp"]).seed.nunique()
+    full = ok[ok == x.seed.nunique()].index
+    for k in x.groupby(["method", "hp"]).size().index.difference(full):
+        print(f"  excluded (valid on {ok.get(k, 0)}/{x.seed.nunique()} seeds): {k[0]} {k[1]}")
+    g = x.groupby(["method", "hp"])[M].mean()
+    return g.loc[g.index.isin(full)]
+
+
 def dmap(pdir, *_):
     """Sec. 50.14: the paper's methods across designs (G_* = distinct, H_* = stage-1c regression designs). Per design
     and method the grid setting with the best seed-mean planted recovery (as in sec. 50.12); paired differences
@@ -234,9 +246,9 @@ def dmap(pdir, *_):
     M = ["n_planted_found", "planted_recovery", "union_f1", "dissim"]
     cname = {"latr2p1000": "latr2p1000"}
     for dz, x in d.groupby("design"):
-        g = x.groupby(["method", "hp"])[M].mean().dropna(subset=["planted_recovery", "union_f1"])
-        best = g.loc[g.groupby(level=0)["planted_recovery"].idxmax()]
         print(f"\n==== {dz}: rows per method {x.groupby('method').size().to_dict()}")
+        g = complete_grid(x, M)
+        best = g.loc[g.groupby(level=0)["planted_recovery"].idxmax()]
         print(best.sort_values("planted_recovery", ascending=False).round(3).to_string())
         if "GEMSSjoint" not in best.index.get_level_values(0):
             continue
