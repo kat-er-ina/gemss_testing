@@ -45,6 +45,13 @@ Sec. 50.18 (noise and spike width as per-component latents; user 2026-11-30: "bu
 Sec. 50.22 (units test; user 2026-12-01: "go") adds
   --y-mult c               y multiplied by c before fitting (the units of y; supports and metrics are unchanged by it)
   --y-std                  y divided by its s.d. (no centring), the unit-free input; recorded: y_mult, y_std, y_sd_raw
+                           (sec. 50.24: --y-std and --y-mult combine: y / sd(y) * c, i.e. the scale sd(y) / c)
+
+Sec. 50.24 (learned prior-to-noise ratio, shared vs per-component; user 2026-12-01: "go") adds
+  --latent ratio           spike s.d. r * sigma with the ratio r latent (started at --var-spike), slab var_slab * sigma
+  --latent-noise learn|fixed  sigma^2 latent (default, as sec. 50.18) or fixed at 1 (on y / sd(y): sigma = sd(y))
+  --latent-shared          the latent scales are one factor shared by all components
+  and records lat_ratio (spike / sigma per component), latent_noise, latent_shared.
 """
 import argparse, os, sys, time
 import numpy as np, pandas as pd, torch
@@ -84,7 +91,9 @@ def lat_cols(a, W, raw, oracle_each, pl):
     """Sec. 50.18 columns (empty strings when --latent none, so all CSVs share the header)."""
     L = getattr(W, "latent_", None) if a.latent != "none" else None
     j = lambda v: ";".join(f"{x:.6g}" for x in v)
-    return dict(latent=a.latent, lat_sigma2=j(L["sigma2"]) if L else "", lat_sd_log_sigma2=j(L["sd_log_sigma2"]) if L else "",
+    return dict(latent=a.latent, latent_noise=a.latent_noise if L else "", latent_shared=a.latent_shared if L else "",
+                lat_ratio=j(L["ratio"]) if L else "",
+                lat_sigma2=j(L["sigma2"]) if L else "", lat_sd_log_sigma2=j(L["sd_log_sigma2"]) if L else "",
                 lat_spike=j(L["spike"]) if L else "", lat_alpha=j(L["alpha"]) if L else "",
                 raw_supports=";".join(",".join(map(str, r)) for r in raw), oracle_each=j(oracle_each),
                 planted=";".join(",".join(map(str, sorted(b))) for b in pl))
@@ -109,7 +118,9 @@ def main():
                     default="unit")
     ap.add_argument("--temper-T", dest="temper_T", type=int, default=4000)
     ap.add_argument("--init", choices=["default", "planted"], default="default")
-    ap.add_argument("--latent", choices=["none", "fixed", "prop", "free"], default="none")
+    ap.add_argument("--latent", choices=["none", "fixed", "prop", "free", "ratio"], default="none")
+    ap.add_argument("--latent-noise", dest="latent_noise", choices=["learn", "fixed"], default="learn")
+    ap.add_argument("--latent-shared", dest="latent_shared", action="store_true")
     ap.add_argument("--y-mult", dest="y_mult", type=float, default=1.0)
     ap.add_argument("--y-std", dest="y_std", action="store_true")
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 26)))
@@ -126,7 +137,7 @@ def main():
             raise SystemExit("--y-mult / --y-std: regression only")
         if a.y_std:                                     # sec. 50.22: unit-free input
             y = y / y_sd_raw
-        elif a.y_mult != 1.0:                           # sec. 50.22: the units of y
+        if a.y_mult != 1.0:                             # sec. 50.22: the units of y (sec. 50.24: also after --y-std)
             y = y * a.y_mult
         task = "classification" if a.binarize else "regression"
         P = X.shape[1]
@@ -142,7 +153,7 @@ def main():
                         "temper-oracle": dict(mode="temper", start=1.0, var=oracle, T=a.temper_T)}[a.noise]
         if a.latent != "none" and a.noise != "unit":
             raise SystemExit("--latent replaces the noise setting: use --noise unit")
-        a.latent_opts = None if a.latent == "none" else dict(width=a.latent)
+        a.latent_opts = None if a.latent == "none" else dict(width=a.latent, noise=a.latent_noise, shared=a.latent_shared)
         a.init_mu = None
         if a.init == "planted":
             mu = np.zeros((K, P))

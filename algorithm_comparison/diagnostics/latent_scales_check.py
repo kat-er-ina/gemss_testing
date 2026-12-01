@@ -4,9 +4,10 @@
    gradient and Hessian in (log s, log v).
 2. Its z-derivatives equal RegressionTarget._prior_terms (gemss's estimator) at fixed widths, and log p differs only
    by a constant (the normalisation).
-3. WeightFixRunner.lat_terms (widths fixed / prop / free) vs autograd of an independent implementation of the full
-   model log p(y, z, u[, w]): gradient and Hessian diagonal over the extended latent.
-4. --optim [T]: the optimiser. K = 1, WeightFixRunner's ngvi updates vs reparameterisation-gradient VI (Adam) on the
+3. WeightFixRunner.lat_terms (widths fixed / prop / free / ratio, noise learned or fixed) vs autograd of an independent
+   implementation of the full model log p(y, z, [u], [w]): gradient and Hessian diagonal over the extended latent.
+   Then (sec. 50.24) shared scales: K = 1 shared bit-identical to per-component; K = 3 shared scales stay identical.
+4. --optim [T]: the optimiser (widths fixed / prop / free / ratio; ratio also with the noise fixed). K = 1, WeightFixRunner's ngvi updates vs reparameterisation-gradient VI (Adam) on the
    same ELBO, same start; Polyak-averaged optima must agree (0.25 posterior s.d. per coefficient, 0.1 on the log scales).
 5. --smoke: prior_rq1.py --latent fixed|prop|free, short runs.
 Usage: latent_scales_check.py [--optim [T]] [--smoke OUTDIR]
@@ -80,35 +81,72 @@ ok &= float(c.max() - c.min()) < 1e-8
 print("3. lat_terms vs autograd of the full model")
 n = 30
 X = np.random.default_rng(1).normal(size=(n, p)); y = X[:, :D] @ np.array([2.0, -1.0, 0.5, 1.5]) + 0.3 * np.random.default_rng(2).normal(size=n)
-for width in ["fixed", "prop", "free"]:
+COMBOS = [("fixed", "learn"), ("prop", "learn"), ("free", "learn"), ("ratio", "learn"), ("free", "fixed"), ("ratio", "fixed")]
+for width, noise in COMBOS:
     sel = BayesianFeatureSelector(n_features=p, n_components=3, X=X, y=y, prior="sss", sss_sparsity=D, var_slab=32.0,
                                   var_spike=0.03, batch_size=6, n_iter=10)
-    r = make_runner(sel, "ngvi", step_rule="invL", latent=dict(width=width))
+    r = make_runner(sel, "ngvi", step_rule="invL", latent=dict(width=width, noise=noise))
     r.target.X, r.target.y = r.target.X.double(), r.target.y.double()
     r.target.colsq = (r.target.X ** 2).sum(0)
-    d = r.lat["d"]
-    x = torch.cat([torch.randn(B, p) * 0.5, torch.randn(B, 1) * 0.5 + 0.2] + ([torch.log(torch.full((B, 1), 0.05))
-                                                                              + 0.3 * torch.randn(B, 1)] if d == 2 else []), 1)
+    hw = width in ("free", "ratio")
+    x = torch.cat([torch.randn(B, p) * 0.5] + ([torch.randn(B, 1) * 0.5 + 0.2] if noise == "learn" else [])
+                  + ([torch.log(torch.full((B, 1), 0.05)) + 0.3 * torch.randn(B, 1)] if hw else []), 1)
+    assert x.shape[1] == p + r.lat["d"]
     lp, gp, Hp, _ = r.lat_terms(x, sup)
     Xt, yt = r.target.X, r.target.y
 
     def full(q):
-        zq, u = q[:, :p], q[:, p]
+        zq, col = q[:, :p], p
+        if noise == "learn":
+            u = q[:, col]; col += 1
+        else:
+            u = torch.zeros(q.shape[0])                      # noise_start 1
+        w = q[:, col] if hw else None
         if width == "prop":
             s_, v_ = math.log(0.03) + 0.5 * u, math.log(32.0) + 0.5 * u
+        elif width == "ratio":
+            s_, v_ = w + 0.5 * u, math.log(32.0) + 0.5 * u
+        elif width == "free":
+            s_, v_ = w, torch.full_like(u, math.log(32.0))
         else:
-            s_ = q[:, p + 1] if width == "free" else torch.full_like(u, math.log(0.03))
-            v_ = torch.full_like(u, math.log(32.0))
-        sig2 = u.exp()
-        lik = (-0.5 * L2P - 0.5 * u[:, None] - 0.5 * (yt[None] - zq @ Xt.T) ** 2 / sig2[:, None]).sum(-1)
-        out = sss_ref(zq, s_, v_, sup) + lik - 0.5 * (u / 3.0) ** 2
-        if width == "free":
-            out = out - 0.5 * ((q[:, p + 1] - math.log(0.1)) / 2.0) ** 2
+            s_, v_ = torch.full_like(u, math.log(0.03)), torch.full_like(u, math.log(32.0))
+        lik = (-0.5 * L2P - 0.5 * u[:, None] - 0.5 * (yt[None] - zq @ Xt.T) ** 2 / u.exp()[:, None]).sum(-1)
+        out = sss_ref(zq, s_, v_, sup) + lik
+        if noise == "learn":
+            out = out - 0.5 * (u / 3.0) ** 2
+        if hw:
+            out = out - 0.5 * ((w - math.log(0.1)) / 2.0) ** 2
         return out
     xx = x.clone().requires_grad_(True)
     ga, Ha = hess_diag(full, xx)
-    print(f" width {width}:")
+    print(f" width {width}, noise {noise}:")
     report("log p", lp, full(x)); report("gradient", gp, ga); report("Hessian diag", Hp, Ha)
+
+print("5. shared scales (one factor for all components)")
+torch.set_default_dtype(torch.float32)
+Xs = np.random.default_rng(3).normal(size=(60, 30)); ys = Xs[:, :3] @ np.array([1.5, -1.0, 2.0]) + 0.4 * np.random.default_rng(4).normal(size=60)
+
+
+def run_lat(K, shared, steps=300, width="ratio", noise="learn"):
+    torch.manual_seed(11)
+    sl = BayesianFeatureSelector(n_features=30, n_components=K, X=Xs, y=ys, prior="sss", sss_sparsity=3, var_slab=32.0,
+                                 var_spike=0.03, batch_size=16, n_iter=steps)
+    rr = make_runner(sl, "ngvi", step_rule="invL", latent=dict(width=width, noise=noise, shared=shared))
+    rr.run(steps)
+    return rr
+a1, b1 = run_lat(1, False), run_lat(1, True)
+same = bool(torch.equal(a1.mu, b1.mu) and torch.equal(a1.prec, b1.prec))
+ok &= same
+print(f"  K = 1: shared == per-component, bit-identical: {same}")
+for width, noise in [("ratio", "learn"), ("ratio", "fixed"), ("prop", "learn")]:
+    c3, d3 = run_lat(3, True, width=width, noise=noise), run_lat(3, False, width=width, noise=noise)
+    th_s, th_p = c3.mu[:, 30:], d3.mu[:, 30:]
+    spread_s = float((th_s - th_s[:1]).abs().max()); spread_p = float((th_p - th_p[:1]).abs().max())
+    good = spread_s == 0.0 and float((c3.prec[:, 30:] - c3.prec[:1, 30:]).abs().max()) == 0.0 and spread_p > 0
+    ok &= good
+    print(f"  K = 3, {width}/{noise}: shared scales identical across components (spread {spread_s:.1e}); "
+          f"per-component spread {spread_p:.3f}  {'OK' if good else 'FAIL'}")
+torch.set_default_dtype(torch.float64)
 
 if "--optim" in sys.argv:
     # 4. The optimiser: one component (K = 1), the ngvi updates of WeightFixRunner vs an independent optimiser of the same
@@ -122,11 +160,12 @@ if "--optim" in sys.argv:
     X = g.normal(size=(n, p)); y = X[:, :D] @ np.array([2.0, -1.5, 1.0]) + 0.5 * g.normal(size=n)
     T = int(sys.argv[sys.argv.index("--optim") + 1]) if len(sys.argv) > sys.argv.index("--optim") + 1 and \
         sys.argv[sys.argv.index("--optim") + 1].isdigit() else 8000
-    for width, tau in [("fixed", 0.1), ("prop", 0.1), ("free", 0.1)]:
+    for width, noise, tau in [("fixed", "learn", 0.1), ("prop", "learn", 0.1), ("free", "learn", 0.1),
+                              ("ratio", "learn", 0.1), ("ratio", "fixed", 0.1)]:
         torch.manual_seed(1)
         sel = BayesianFeatureSelector(n_features=p, n_components=1, X=X, y=y, prior="sss", sss_sparsity=D,
                                       var_slab=32.0, var_spike=tau, batch_size=16, n_iter=T)
-        r = make_runner(sel, "ngvi", step_rule="invL", latent=dict(width=width))
+        r = make_runner(sel, "ngvi", step_rule="invL", latent=dict(width=width, noise=noise))
         m0, v0 = r.mu[0].clone(), (1.0 / r.prec[0]).clone()
         acc, cnt = torch.zeros_like(m0), 0
         for t in range(T):
@@ -152,7 +191,7 @@ if "--optim" in sys.argv:
         good = bool(dz.max() < 0.25 and dth.max() < 0.1)
         ok &= good
         th = lambda v: " ".join(f"{float(q):.3f}" for q in v[p:])
-        print(f"  {width:5s}: theta ngvi [{th(m_ng)}] adam [{th(m_ad)}] (log sigma^2[, log s]); max |dz|/sd "
+        print(f"  {width:5s}/{noise:5s}: theta ngvi [{th(m_ng)}] adam [{th(m_ad)}] ([log sigma^2] [log s or r]); max |dz|/sd "
               f"{float(dz.max()):.3f}, max |dtheta| {float(dth.max()):.3f}; sd ratio ngvi/adam theta "
               f"[{' '.join(f'{float(a / b):.2f}' for a, b in zip(sd_ng[p:], sd_ad[p:]))}]  {'OK' if good else 'FAIL'}")
 

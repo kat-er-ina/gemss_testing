@@ -36,7 +36,10 @@
 #       26-50 to evaluate). The published code's fresh-seed runs on the five designs are the I jobs.
 #   L   sec. 50.22 the units test (user 2026-12-01: "go"): F3J spike 0.03 / unit noise with y x {0.1, 0.3, 3, 10}, on
 #       y / sd(y), and the width proportional to the learned noise on y / sd(y); six designs, seeds 26-50 (y x 1 = K)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L   (submits only). Results: ~/amvi_compare/results/prior/
+#   M   sec. 50.24 the (scale, ratio) map on y / sd(y) (user 2026-12-01: "go"): default, sigma = 0.5 / 2 sd(y), ratio
+#       learned per component / shared (sigma = sd y), sigma learned shared (ratio 0.03), both learned shared; six
+#       designs, fresh seeds 51-75
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -236,6 +239,18 @@ L)
     t=L_${dn}_unit03_std; sub $t $tl "$HDR; $RQ $dargs --y-std --out $R/$t.csv"
     t=L_${dn}_prop03_std; sub $t $tl "$HDR; $RQ $dargs --y-std --latent prop --out $R/$t.csv"
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L"; exit 1 ;;
+M)
+  RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --y-std --seeds $(seq -s ' ' 51 75)"
+  for design in "distinct|--generator distinct" "latr5|--generator latent --rank 5" "latr10|--generator latent --rank 10" \
+                "equicorr|--generator equicorr" "latr2p1000|--generator latent --p 1000" "rq1|--generator latent"; do
+    dn=${design%%|*}; dargs=${design#*|}
+    tl=2:00:00; [ $dn = latr2p1000 ] && tl=6:00:00
+    for spec in "def|" "sc0.5|--y-mult 2" "sc2|--y-mult 0.5" "ratio_pc|--latent ratio --latent-noise fixed" \
+                "ratio_sh|--latent ratio --latent-noise fixed --latent-shared" "scale_sh|--latent prop --latent-shared" \
+                "both_sh|--latent ratio --latent-shared"; do
+      t=M_${dn}_${spec%%|*}; sub $t $tl "$HDR; $RQ $dargs ${spec#*|} --out $R/$t.csv"
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

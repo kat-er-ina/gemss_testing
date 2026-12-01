@@ -1,6 +1,6 @@
 """Plan sec. 50: the prior as a design choice — semi-synthetic screen (F3J, full-data fits, D in {S, 10}).
 
-Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide|units]
+Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide|units|ratio]
   pilot   Student-t pilot (T_*.csv; diabetes X, S 1/3/5, replicates 1-10) vs the sss estimator (sec. 46 S_* rows) and
           the exact sss (sec. 47 X32_* rows) on the same replicates; applies the reading fixed in sec. 50.
   stage1  stage 1a (P_*.csv, Student-t grid PT_*.csv) plus the two spike-0.1 sss variants from secs. 46-47.
@@ -581,6 +581,80 @@ def dunits(pdir, *_):
     print(f"  -> (b) {win} (worst-case difference prop - F3J = {wd:+.3f}; adaptive wins within 0.02)")
 
 
+RATIO_ARMS = ["def", "sc0.5", "sc2", "ratio_pc", "ratio_sh", "scale_sh", "both_sh"]
+RATIO_ADAPTIVE = {"ratio_pc", "ratio_sh", "scale_sh", "both_sh"}
+RATIO_SHARED = {"ratio_sh", "scale_sh", "both_sh"}
+
+
+def dratio(pdir, *_):
+    """Sec. 50.24: the (scale, ratio) map on y / sd(y), fresh seeds 51-75, six designs. Arms: def (sigma = sd y, ratio
+    0.03), sc0.5 / sc2 (sigma = 0.5 / 2 sd y, ratio 0.03), ratio_pc / ratio_sh (sigma = sd y, ratio learned per
+    component / shared), scale_sh (sigma learned shared, ratio 0.03), both_sh (sigma and ratio learned, shared).
+    Rule fixed before the run: worst-case deficit (sec. 50.20). Among arms within 0.02 of the smallest worst case, an
+    adaptive arm beats a fixed one, a shared adaptive arm beats a per-component one, then the smallest worst case."""
+    M = ["planted_recovery", "union_f1"]
+    seeds = list(range(51, 76))
+    C = {a: {} for a in RATIO_ARMS}
+    for a in RATIO_ARMS:
+        for d in DEC_DES:
+            f = os.path.join(pdir, f"M_{d}_{a}.csv")
+            if os.path.exists(f) and os.path.getsize(f) > 0:
+                C[a][d] = pd.read_csv(f).set_index("seed").sort_index()
+    arms = [a for a in RATIO_ARMS if all(d in C[a] and list(C[a][d].index) == seeds and C[a][d][M].notna().all().all()
+                                         for d in DEC_DES)]
+    for a in RATIO_ARMS:
+        if a not in arms:
+            print(f"  EXCLUDED (incomplete): {a}")
+
+    def learned(x):
+        if "lat_ratio" not in x or not isinstance(x.lat_ratio.iloc[0], str) or not x.lat_ratio.iloc[0]:
+            return ""
+        g = lambda q, c: float(np.exp(np.average(np.log(np.array(q[c].split(";"), float)),
+                                                 weights=np.array(q.lat_alpha.split(";"), float)[:len(q[c].split(";"))])))
+        r = x.apply(lambda q: g(q, "lat_ratio"), axis=1); sg = x.apply(lambda q: g(q, "lat_sigma2") ** 0.5, axis=1)
+        return f"ratio {r.median():.3f} [{r.quantile(.1):.3f}-{r.quantile(.9):.3f}], sigma/sd(y) {sg.median():.2f}"
+    deficit, flag = {a: [] for a in arms}, {a: [] for a in arms}
+    for dz in DEC_DES:
+        print(f"\n==== {dz} (seeds 51-75, y / sd(y))")
+        rows = [dict(arm=a, **C[a][dz][["n_planted_found"] + M].mean().round(3).to_dict(),
+                     fit_s=round(float(C[a][dz].fit_seconds.mean()), 1), learned=learned(C[a][dz])) for a in arms]
+        print(pd.DataFrame(rows).to_string(index=False))
+        for m in M:
+            best = max(arms, key=lambda a: C[a][dz][m].mean())
+            for a in arms:
+                mm, lo, hi = _ci(C[best][dz][m] - C[a][dz][m]) if a != best else (0.0, 0.0, 0.0)
+                deficit[a].append((mm, dz, m))
+                if mm > 0.02 and lo > 0:
+                    flag[a].append(f"{dz} {m} {mm:.3f} [{lo:.3f},{hi:.3f}]")
+        if "def" in arms:
+            for a in arms:
+                if a == "def":
+                    continue
+                dd = C[a][dz][M] - C["def"][dz][M]
+                print(f"  {a:9s} - def: " + " | ".join(f"{_ci(dd[m])[0]:+.3f} [{_ci(dd[m])[1]:+.3f},{_ci(dd[m])[2]:+.3f}]" for m in M))
+    worst = {a: max(deficit[a]) for a in arms}
+    print("\n==== decision (sec. 50.24)")
+    for a in sorted(arms, key=lambda a: worst[a][0]):
+        kind = ("adaptive, shared" if a in RATIO_SHARED else "adaptive, per-component") if a in RATIO_ADAPTIVE else "fixed"
+        print(f"  {a:9s} ({kind:23s}) worst-case deficit {worst[a][0]:.3f} ({worst[a][1]}, {worst[a][2]}); flags: {flag[a] or 'none'}")
+    if arms:
+        W = min(worst[a][0] for a in arms)
+        near = [a for a in arms if worst[a][0] <= W + 0.02]
+        pool = [a for a in near if a in RATIO_ADAPTIVE] or near
+        if any(a in RATIO_SHARED for a in pool):
+            pool = [a for a in pool if a in RATIO_SHARED or a not in RATIO_ADAPTIVE]
+        win = min(pool, key=lambda a: worst[a][0])
+        print(f"  within 0.02 of the smallest worst case ({W:.3f}): {near}; preference pool: {pool}")
+        print(f"  -> WINNER: {win}" + (f"; flag: {flag[win]}" if flag[win] else "; no flag"))
+    if "def" in arms:
+        print("\n==== default on fresh seeds 51-75 vs seeds 26-50 (L_*_unit03_std), descriptive")
+        for dz in DEC_DES:
+            f = os.path.join(pdir, f"L_{dz}_unit03_std.csv")
+            old = pd.read_csv(f)[M].mean() if os.path.exists(f) else pd.Series({m: np.nan for m in M})
+            new = C["def"][dz][M].mean()
+            print(f"  {dz:11s} 26-50: {old.iloc[0]:.3f} / {old.iloc[1]:.3f}   51-75: {new.iloc[0]:.3f} / {new.iloc[1]:.3f}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
