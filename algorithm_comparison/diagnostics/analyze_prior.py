@@ -1,6 +1,6 @@
 """Plan sec. 50: the prior as a design choice — semi-synthetic screen (F3J, full-data fits, D in {S, 10}).
 
-Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide]
+Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide|units]
   pilot   Student-t pilot (T_*.csv; diabetes X, S 1/3/5, replicates 1-10) vs the sss estimator (sec. 46 S_* rows) and
           the exact sss (sec. 47 X32_* rows) on the same replicates; applies the reading fixed in sec. 50.
   stage1  stage 1a (P_*.csv, Student-t grid PT_*.csv) plus the two spike-0.1 sss variants from secs. 46-47.
@@ -520,6 +520,67 @@ def ddecide(pdir, *_):
               (f"; flag: {flag[win]}" if flag[win] else "; no flag"))
 
 
+UNIT_MULT = ["0.1", "0.3", "3", "10"]
+
+
+def dunits(pdir, *_):
+    """Sec. 50.22: the units test, seeds 26-50, six designs. Readings fixed before the run:
+    (a) units matter for F3J spike 0.03 / unit noise if y x c (c in 0.1, 0.3, 3, 10; L_<d>_unit03_x<c>) is worse than
+        y x 1 (K_<d>_unit03) by more than 0.02 with the paired 95 % CI excluding 0 (mean < -0.02, upper bound < 0) on
+        planted recovery or union-F1, on some design;
+    (b) between the unit-free candidates, F3J 0.03 on y / sd(y) (L_<d>_unit03_std) and the width proportional to the
+        learned noise on y / sd(y) (L_<d>_prop03_std): the sec. 50.20 worst-case rule; if their worst cases are within
+        0.02, the adaptive one wins (the user's principle, recorded before the run)."""
+    M = ["planted_recovery", "union_f1"]
+    rd = lambda f: pd.read_csv(os.path.join(pdir, f)).set_index("seed").sort_index()
+    seeds = list(range(26, 51))
+    print("==== (a) F3J spike 0.03, unit noise: y x c minus y x 1, mean [95 % CI]: recovery | union-F1")
+    matter = []
+    for dz in DEC_DES:
+        base = rd(f"K_{dz}_unit03.csv")
+        line = []
+        for c in UNIT_MULT + ["std"]:
+            x = rd(f"L_{dz}_unit03_{'std' if c == 'std' else 'x' + c}.csv")
+            assert list(x.index) == seeds and list(base.index) == seeds, (dz, c)
+            out = []
+            for m in M:
+                mm, lo, hi = _ci(x[m] - base[m])
+                cost = mm < -0.02 and hi < 0
+                if cost and c != "std":
+                    matter.append(f"{dz} x{c} {m} {mm:+.3f} [{lo:+.3f},{hi:+.3f}]")
+                out.append(f"{mm:+.3f}{'!' if cost else ('*' if (lo > 0 or hi < 0) else ' ')}")
+            line.append(f"{('x' + c) if c != 'std' else 'std':>5s} {out[0]}|{out[1]}")
+        print(f"  {dz:11s} " + "   ".join(line))
+    print("  ('!' = worse by > 0.02 with CI excluding 0; '*' = CI excludes 0; std = y / sd(y), shown for reference)")
+    print(f"  -> (a) units matter for the fixed method: {'YES' if matter else 'NO'}" + (f": {matter}" if matter else ""))
+    print("\n==== (b) unit-free candidates (y / sd(y)), sec. 50.20 rule; adaptive wins within 0.02")
+    C = {"F3J-0.03-std": {d: rd(f"L_{d}_unit03_std.csv") for d in DEC_DES},
+         "prop0.03-std": {d: rd(f"L_{d}_prop03_std.csv") for d in DEC_DES}}
+    ref = {d: rd(f"K_{d}_unit03.csv") for d in DEC_DES}
+    deficit, flag = {c: [] for c in C}, {c: [] for c in C}
+    for dz in DEC_DES:
+        rows = [dict(candidate=c, **C[c][dz][["n_planted_found"] + M].mean().round(3).to_dict(),
+                     fit_s=round(float(C[c][dz].fit_seconds.mean()), 1)) for c in C]
+        rows.append(dict(candidate="(ref) F3J-0.03 raw y", **ref[dz][["n_planted_found"] + M].mean().round(3).to_dict(),
+                         fit_s=round(float(ref[dz].fit_seconds.mean()), 1)))
+        print(f"  -- {dz}\n" + pd.DataFrame(rows).to_string(index=False))
+        for m in M:
+            best = max(C, key=lambda c: C[c][dz][m].mean())
+            for c in C:
+                mm, lo, hi = _ci(C[best][dz][m] - C[c][dz][m]) if c != best else (0.0, 0.0, 0.0)
+                deficit[c].append((mm, dz, m))
+                if mm > 0.02 and lo > 0:
+                    flag[c].append(f"{dz} {m} {mm:.3f} [{lo:.3f},{hi:.3f}]")
+        d = C["prop0.03-std"][dz][M] - C["F3J-0.03-std"][dz][M]
+        print("  prop - F3J (paired): " + " | ".join(f"{m} {_ci(d[m])[0]:+.3f} [{_ci(d[m])[1]:+.3f},{_ci(d[m])[2]:+.3f}]" for m in M))
+    worst = {c: max(deficit[c]) for c in C}
+    for c in C:
+        print(f"  {c:13s} worst-case deficit {worst[c][0]:.3f} ({worst[c][1]}, {worst[c][2]}); flags: {flag[c] or 'none'}")
+    wd = worst["prop0.03-std"][0] - worst["F3J-0.03-std"][0]
+    win = "prop0.03-std" if wd <= 0.02 else "F3J-0.03-std"
+    print(f"  -> (b) {win} (worst-case difference prop - F3J = {wd:+.3f}; adaptive wins within 0.02)")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits}[mode](sys.argv[1], sys.argv[2], sys.argv[3])

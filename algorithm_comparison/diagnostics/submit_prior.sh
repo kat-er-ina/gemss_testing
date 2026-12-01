@@ -34,7 +34,9 @@
 #       width proportional to the learned noise at tau 0.03) on fresh seeds 26-50, the five regime-map designs plus the
 #       paper's RQ1 design (latent r2, p 200); the published code at spike 0.1 / 0.03 on RQ1 (seeds 1-25 to choose K,
 #       26-50 to evaluate). The published code's fresh-seed runs on the five designs are the I jobs.
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K   (submits only). Results: ~/amvi_compare/results/prior/
+#   L   sec. 50.22 the units test (user 2026-12-01: "go"): F3J spike 0.03 / unit noise with y x {0.1, 0.3, 3, 10}, on
+#       y / sd(y), and the width proportional to the learned noise on y / sd(y); six designs, seeds 26-50 (y x 1 = K)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -222,6 +224,18 @@ K)
   t=K_rq1_GEMSS10;     sub $t 8:00:00 "$HDR; $TC --seeds $S2 --out $R/$t.csv"
   t=K_rq1_GEMSS03_sel; sub $t 8:00:00 "$HDR; $TC --var-spike 0.03 --seeds $S1 --out $R/$t.csv"
   t=K_rq1_GEMSS03;     sub $t 8:00:00 "$HDR; $TC --var-spike 0.03 --seeds $S2 --out $R/$t.csv" ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K"; exit 1 ;;
+L)
+  RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --seeds $(seq -s ' ' 26 50)"
+  for design in "distinct|--generator distinct" "latr5|--generator latent --rank 5" "latr10|--generator latent --rank 10" \
+                "equicorr|--generator equicorr" "latr2p1000|--generator latent --p 1000" "rq1|--generator latent"; do
+    dn=${design%%|*}; dargs=${design#*|}
+    tl=2:00:00; [ $dn = latr2p1000 ] && tl=6:00:00
+    for c in 0.1 0.3 3 10; do
+      t=L_${dn}_unit03_x$c; sub $t $tl "$HDR; $RQ $dargs --y-mult $c --out $R/$t.csv"
+    done
+    t=L_${dn}_unit03_std; sub $t $tl "$HDR; $RQ $dargs --y-std --out $R/$t.csv"
+    t=L_${dn}_prop03_std; sub $t $tl "$HDR; $RQ $dargs --y-std --latent prop --out $R/$t.csv"
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

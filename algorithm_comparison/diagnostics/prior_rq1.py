@@ -41,6 +41,10 @@ Sec. 50.18 (noise and spike width as per-component latents; user 2026-11-30: "bu
   and records per component (in component order): lat_sigma2, lat_sd_log_sigma2, lat_spike, lat_alpha and the raw
   top-D supports (raw_supports), plus the planted solutions (planted) and each one's OLS residual variance
   (oracle_each).
+
+Sec. 50.22 (units test; user 2026-12-01: "go") adds
+  --y-mult c               y multiplied by c before fitting (the units of y; supports and metrics are unchanged by it)
+  --y-std                  y divided by its s.d. (no centring), the unit-free input; recorded: y_mult, y_std, y_sd_raw
 """
 import argparse, os, sys, time
 import numpy as np, pandas as pd, torch
@@ -106,6 +110,8 @@ def main():
     ap.add_argument("--temper-T", dest="temper_T", type=int, default=4000)
     ap.add_argument("--init", choices=["default", "planted"], default="default")
     ap.add_argument("--latent", choices=["none", "fixed", "prop", "free"], default="none")
+    ap.add_argument("--y-mult", dest="y_mult", type=float, default=1.0)
+    ap.add_argument("--y-std", dest="y_std", action="store_true")
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 26)))
     ap.add_argument("--n-iter", dest="n_iter", type=int, default=None)
     ap.add_argument("--out", required=True)
@@ -115,6 +121,13 @@ def main():
     rows = []
     for seed in a.seeds:
         X, y, truth, planted = make_data(a, seed)
+        y_sd_raw = float(np.std(y))
+        if (a.y_std or a.y_mult != 1.0) and a.binarize:
+            raise SystemExit("--y-mult / --y-std: regression only")
+        if a.y_std:                                     # sec. 50.22: unit-free input
+            y = y / y_sd_raw
+        elif a.y_mult != 1.0:                           # sec. 50.22: the units of y
+            y = y * a.y_mult
         task = "classification" if a.binarize else "regression"
         P = X.shape[1]
         pl = [list(v) for v in (planted.values() if isinstance(planted, dict) else planted)]
@@ -152,6 +165,7 @@ def main():
                          union_f1=uf, planted_recovery=float(np.mean(best)), n_planted_found=int(sum(b >= 0.8 for b in best)),
                          n_planted_found50=int(sum(b >= 0.5 for b in best)),
                          noise=a.noise, init=a.init, oracle_var=oracle, lasso_var=lasso_var,
+                         y_mult=a.y_mult, y_std=a.y_std, y_sd_raw=y_sd_raw,
                          temper_T=a.temper_T if a.noise.startswith("temper") else None,
                          noise_var_final=(nh[-1][1] if nh else (a.noise_opts or {}).get("var", 1.0)),
                          elbo_model=getattr(W, "elbo_model_", np.nan),
