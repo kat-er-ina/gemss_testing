@@ -52,6 +52,10 @@ Sec. 50.24 (learned prior-to-noise ratio, shared vs per-component; user 2026-12-
   --latent-noise learn|fixed  sigma^2 latent (default, as sec. 50.18) or fixed at 1 (on y / sd(y): sigma = sd(y))
   --latent-shared          the latent scales are one factor shared by all components
   and records lat_ratio (spike / sigma per component), latent_noise, latent_shared.
+
+Sec. 50.26 (factorial; user 2026-12-01: "go for factorial design") adds
+  --y-noise s              response noise N(0, (s * sd(clean y))^2) added to y before any scaling, drawn from
+                           default_rng(10000 + seed) (the same draw as tuned_compare.py R8b); recorded as y_noise
 """
 import argparse, os, sys, time
 import numpy as np, pandas as pd, torch
@@ -123,6 +127,7 @@ def main():
     ap.add_argument("--latent-shared", dest="latent_shared", action="store_true")
     ap.add_argument("--y-mult", dest="y_mult", type=float, default=1.0)
     ap.add_argument("--y-std", dest="y_std", action="store_true")
+    ap.add_argument("--y-noise", dest="y_noise", type=float, default=0.0)
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 26)))
     ap.add_argument("--n-iter", dest="n_iter", type=int, default=None)
     ap.add_argument("--out", required=True)
@@ -132,6 +137,10 @@ def main():
     rows = []
     for seed in a.seeds:
         X, y, truth, planted = make_data(a, seed)
+        if a.y_noise > 0:                               # sec. 50.26: response noise (as tuned_compare R8b)
+            if a.binarize:
+                raise SystemExit("--y-noise: regression only")
+            y = y + np.random.default_rng(10000 + seed).normal(0.0, a.y_noise * float(np.std(y)), size=len(y))
         y_sd_raw = float(np.std(y))
         if (a.y_std or a.y_mult != 1.0) and a.binarize:
             raise SystemExit("--y-mult / --y-std: regression only")
@@ -176,7 +185,7 @@ def main():
                          union_f1=uf, planted_recovery=float(np.mean(best)), n_planted_found=int(sum(b >= 0.8 for b in best)),
                          n_planted_found50=int(sum(b >= 0.5 for b in best)),
                          noise=a.noise, init=a.init, oracle_var=oracle, lasso_var=lasso_var,
-                         y_mult=a.y_mult, y_std=a.y_std, y_sd_raw=y_sd_raw,
+                         y_mult=a.y_mult, y_std=a.y_std, y_sd_raw=y_sd_raw, y_noise=a.y_noise,
                          temper_T=a.temper_T if a.noise.startswith("temper") else None,
                          noise_var_final=(nh[-1][1] if nh else (a.noise_opts or {}).get("var", 1.0)),
                          elbo_model=getattr(W, "elbo_model_", np.nan),

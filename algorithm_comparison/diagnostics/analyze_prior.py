@@ -1,6 +1,6 @@
 """Plan sec. 50: the prior as a design choice — semi-synthetic screen (F3J, full-data fits, D in {S, 10}).
 
-Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide|units|ratio]
+Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide|units|ratio|factorial]
   pilot   Student-t pilot (T_*.csv; diabetes X, S 1/3/5, replicates 1-10) vs the sss estimator (sec. 46 S_* rows) and
           the exact sss (sec. 47 X32_* rows) on the same replicates; applies the reading fixed in sec. 50.
   stage1  stage 1a (P_*.csv, Student-t grid PT_*.csv) plus the two spike-0.1 sss variants from secs. 46-47.
@@ -655,6 +655,80 @@ def dratio(pdir, *_):
             print(f"  {dz:11s} 26-50: {old.iloc[0]:.3f} / {old.iloc[1]:.3f}   51-75: {new.iloc[0]:.3f} / {new.iloc[1]:.3f}")
 
 
+FAC_ST, FAC_P, FAC_S = ["lat", "equi", "dist"], ["200", "1000", "5000"], ["0", "0.3", "1"]
+FAC_C = ["def", "scale_sh", "ratio_sh"]
+
+
+def dfactorial(pdir, *_):
+    """Sec. 50.26: factorial structure {latent r2, equicorr, distinct} x p {200, 1000, 5000} x response noise s {0, 0.3,
+    1} (27 cells), candidates def / scale_sh / ratio_sh (sec. 50.25) on y / sd(y), fresh seeds 76-100. Readings fixed
+    before the run. Per cell and metric (planted recovery, union-F1): deficit to the cell's best candidate (paired).
+    FLAG: > 0.02 with the 95 % CI excluding 0 (reported; with 54 comparisons per candidate some are expected by chance).
+    FAILURE: > 0.05 with the CI excluding 0 (the reading). H1 holds over this range if some candidate has no failure in
+    any cell; then the recommended candidate is, among those, adaptive-shared before fixed (sec. 50.24), then the
+    smaller worst-case deficit over all cells. Otherwise H2: the failure map by factor level."""
+    M = ["planted_recovery", "union_f1"]
+    seeds = list(range(76, 101))
+    cells = [(st, p, sn) for st in FAC_ST for p in FAC_P for sn in FAC_S]
+    D = {}
+    for st, p, sn in cells:
+        for c in FAC_C:
+            f = os.path.join(pdir, f"N_{st}_p{p}_s{sn}_{c}.csv")
+            if os.path.exists(f) and os.path.getsize(f) > 0:
+                D[(st, p, sn, c)] = pd.read_csv(f).set_index("seed").sort_index()
+    cands = [c for c in FAC_C if all((st, p, sn, c) in D and list(D[(st, p, sn, c)].index) == seeds
+                                     and D[(st, p, sn, c)][M].notna().all().all() for st, p, sn in cells)]
+    for c in FAC_C:
+        if c not in cands:
+            miss = [k[:3] for k in cells if (*k, c) not in D or list(D[(*k, c)].index) != seeds]
+            print(f"  EXCLUDED (incomplete): {c} on {miss[:6]}{' ...' if len(miss) > 6 else ''}")
+    rows, deficit, flags, fails = [], {c: [] for c in cands}, {c: [] for c in cands}, {c: [] for c in cands}
+    for st, p, sn in cells:
+        row = dict(structure=st, p=int(p), s=float(sn))
+        for m in M:
+            best = max(cands, key=lambda c: D[(st, p, sn, c)][m].mean())
+            for c in cands:
+                row[f"{c}:{'rec' if m == 'planted_recovery' else 'uF1'}"] = round(D[(st, p, sn, c)][m].mean(), 3)
+                mm, lo, hi = _ci(D[(st, p, sn, best)][m] - D[(st, p, sn, c)][m]) if c != best else (0.0, 0.0, 0.0)
+                deficit[c].append((mm, (st, p, sn), m))
+                if mm > 0.02 and lo > 0:
+                    flags[c].append((st, p, sn, m, round(mm, 3)))
+                if mm > 0.05 and lo > 0:
+                    fails[c].append((st, p, sn, m, round(mm, 3)))
+        row["best_rec"] = round(max(D[(st, p, sn, c)].planted_recovery.mean() for c in cands), 3)
+        rows.append(row)
+    pd.set_option("display.width", 250)
+    print(pd.DataFrame(rows).to_string(index=False))
+    print("\n==== per-factor mean deficit to the cell's best (recovery | union-F1), descriptive")
+    for fac, idx, levels in (("structure", 0, FAC_ST), ("p", 1, FAC_P), ("noise s", 2, FAC_S)):
+        for lv in levels:
+            out = []
+            for c in cands:
+                dr = [d for d, k, m in deficit[c] if k[idx] == lv and m == "planted_recovery"]
+                du = [d for d, k, m in deficit[c] if k[idx] == lv and m == "union_f1"]
+                out.append(f"{c} {np.mean(dr):.3f} | {np.mean(du):.3f}")
+            print(f"  {fac:9s} {lv:5s}  " + "    ".join(out))
+    print("\n==== flags (> 0.02, CI excluding 0) and failures (> 0.05, CI excluding 0)")
+    for c in cands:
+        w = max(deficit[c])
+        print(f"  {c:9s} worst-case deficit {w[0]:.3f} {w[1]} {w[2]}; flags {len(flags[c])}; failures {len(fails[c])}: {fails[c] or 'none'}")
+    ok = [c for c in cands if not fails[c]]
+    print("\n==== reading (sec. 50.26)")
+    if ok:
+        pref = [c for c in ok if c in RATIO_SHARED] or ok
+        win = min(pref, key=lambda c: max(deficit[c])[0])
+        print(f"  H1 holds over this range: candidates without failure {ok} -> recommended {win}")
+    else:
+        print("  H2: every candidate fails somewhere. Failure map by factor level (cells with a failure / cells):")
+        for c in cands:
+            for fac, idx, levels in (("structure", 0, FAC_ST), ("p", 1, FAC_P), ("noise s", 2, FAC_S)):
+                cnt = {lv: len({f[:3] for f in fails[c] if f[idx] == lv}) for lv in levels}
+                print(f"    {c:9s} {fac:9s} " + ", ".join(f"{lv}: {cnt[lv]}/9" for lv in levels))
+        for st, p, sn in cells:
+            good = [c for c in cands if not any(f[:3] == (st, p, sn) for f in fails[c])]
+            print(f"    cell {st:4s} p {p:4s} s {sn:3s}: candidates without failure {good}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial}[mode](sys.argv[1], sys.argv[2], sys.argv[3])

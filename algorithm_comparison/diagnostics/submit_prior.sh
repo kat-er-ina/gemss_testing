@@ -39,7 +39,10 @@
 #   M   sec. 50.24 the (scale, ratio) map on y / sd(y) (user 2026-12-01: "go"): default, sigma = 0.5 / 2 sd(y), ratio
 #       learned per component / shared (sigma = sd y), sigma learned shared (ratio 0.03), both learned shared; six
 #       designs, fresh seeds 51-75
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M   (submits only). Results: ~/amvi_compare/results/prior/
+#   N   sec. 50.26 factorial (user 2026-12-01: "go for factorial design"): structure {latent r2, equicorr, distinct} x
+#       p {200, 1000, 5000} x response noise s {0, 0.3, 1}, candidates def / scale_sh / ratio_sh on y / sd(y), fresh
+#       seeds 76-100 (81 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -251,6 +254,19 @@ M)
       t=M_${dn}_${spec%%|*}; sub $t $tl "$HDR; $RQ $dargs ${spec#*|} --out $R/$t.csv"
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M"; exit 1 ;;
+N)
+  RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --y-std --seeds $(seq -s ' ' 76 100)"
+  for st in "lat|--generator latent" "equi|--generator equicorr" "dist|--generator distinct"; do
+    for p in 200 1000 5000; do
+      tl=2:00:00; [ $p = 1000 ] && tl=6:00:00; [ $p = 5000 ] && tl=16:00:00
+      for sn in 0 0.3 1; do
+        for spec in "def|" "scale_sh|--latent prop --latent-shared" "ratio_sh|--latent ratio --latent-noise fixed --latent-shared"; do
+          t=N_${st%%|*}_p${p}_s${sn}_${spec%%|*}
+          sub $t $tl "$HDR; $RQ ${st#*|} --p $p --y-noise $sn ${spec#*|} --out $R/$t.csv"
+        done
+      done
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"
