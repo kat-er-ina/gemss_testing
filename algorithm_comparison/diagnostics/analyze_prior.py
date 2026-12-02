@@ -708,6 +708,18 @@ def dfactorial(pdir, *_):
                 du = [d for d, k, m in deficit[c] if k[idx] == lv and m == "union_f1"]
                 out.append(f"{c} {np.mean(dr):.3f} | {np.mean(du):.3f}")
             print(f"  {fac:9s} {lv:5s}  " + "    ".join(out))
+    print("\n==== where the learned values land (median over seeds [10 %, 90 %]; y / sd(y), so sigma2 is in var(y) units)")
+    first = lambda s: np.array([float(str(v).split(";")[0]) for v in s if str(v) not in ("nan", "")])
+    for c, col in (("ratio_sh", "lat_ratio"), ("scale_sh", "lat_sigma2")):
+        if c not in cands:
+            continue
+        for st in FAC_ST:
+            for sn in FAC_S:
+                out = []
+                for p in FAC_P:
+                    v = first(D[(st, p, sn, c)][col])
+                    out.append(f"p {p}: {np.median(v):.4f} [{np.percentile(v, 10):.4f}, {np.percentile(v, 90):.4f}]")
+                print(f"  {c:9s} {col:10s} {st:4s} s {sn:3s}  " + "   ".join(out))
     print("\n==== flags (> 0.02, CI excluding 0) and failures (> 0.05, CI excluding 0)")
     for c in cands:
         w = max(deficit[c])
