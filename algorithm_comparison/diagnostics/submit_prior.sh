@@ -42,7 +42,10 @@
 #   N   sec. 50.26 factorial (user 2026-12-01: "go for factorial design"): structure {latent r2, equicorr, distinct} x
 #       p {200, 1000, 5000} x response noise s {0, 0.3, 1}, candidates def / scale_sh / ratio_sh on y / sd(y), fresh
 #       seeds 76-100 (81 jobs)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N   (submits only). Results: ~/amvi_compare/results/prior/
+#   O   sec. 50.28 sample-size sweep (user 2026-12-02: "test with different n"): p 1000, structure {latent r2, equicorr,
+#       distinct} x n {50, 200, 500} x response noise s {0.3, 1}, candidates def / scale_sh / ratio_sh on y / sd(y),
+#       fresh seeds 101-125 (54 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -267,6 +270,19 @@ N)
       done
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N"; exit 1 ;;
+O)
+  RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --y-std --p 1000 --seeds $(seq -s ' ' 101 125)"
+  for st in "lat|--generator latent" "equi|--generator equicorr" "dist|--generator distinct"; do
+    for n in 50 200 500; do
+      tl=3:00:00
+      for sn in 0.3 1; do
+        for spec in "def|" "scale_sh|--latent prop --latent-shared" "ratio_sh|--latent ratio --latent-noise fixed --latent-shared"; do
+          t=O_${st%%|*}_n${n}_s${sn}_${spec%%|*}
+          sub $t $tl "$HDR; $RQ ${st#*|} --n $n --y-noise $sn ${spec#*|} --out $R/$t.csv"
+        done
+      done
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

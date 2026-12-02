@@ -741,6 +741,162 @@ def dfactorial(pdir, *_):
             print(f"    cell {st:4s} p {p:4s} s {sn:3s}: candidates without failure {good}")
 
 
+NS_ST, NS_N, NS_S = ["lat", "equi", "dist"], ["50", "200", "500"], ["0.3", "1"]
+
+
+def dnsweep(pdir, *_):
+    """Sec. 50.28: sample-size sweep at p 1000. Structure {latent r2, equicorr, distinct} x n {50, 200, 500} x response
+    noise s {0.3, 1} (18 cells), candidates def / scale_sh / ratio_sh on y / sd(y), fresh seeds 101-125. Readings fixed
+    before the run.
+    (1) Method: per cell and metric the paired deficit to the cell's best; flag > 0.02 and failure > 0.05, each with the
+        95 % CI excluding 0 (as sec. 50.26). H1 over this range if some candidate has no failure in any cell, else H2
+        with the failure map by factor level.
+    (2) What the learned ratio follows: OLS of log(ratio) on structure intercepts + b log p + c log n over all ratio_sh
+        fits at s 0.3 / 1 (these cells at p 1000, plus the sec. 50.26 cells at n 100, p 200 / 1000 / 5000); 95 % CIs by a
+        bootstrap that resamples fits within each cell. A prediction is consistent if the CI comes within 0.1 of it (the
+        seed spread is tiny, so the CI alone would reject any slightly misspecified form; 0.1 is under half the smallest
+        gap between predictions). p alone: c = 0; p / n: b + c = 0; the per-coefficient noise floor (proportional to
+        n^-1/2): c = -0.5. Exactly one consistent is the answer; none or several: unresolved, report the estimates.
+        Added after a one-seed pilot (reported separately, not part of that rule): a function of n * p, b - c = 0.
+        Model check: per cell, observed vs fitted median;
+        any cell off by > 10 % means the log-linear form misfits (reported)."""
+    M = ["planted_recovery", "union_f1"]
+    seeds = list(range(101, 126))
+    cells = [(st, n, sn) for st in NS_ST for n in NS_N for sn in NS_S]
+    D = {}
+    for st, n, sn in cells:
+        for c in FAC_C:
+            f = os.path.join(pdir, f"O_{st}_n{n}_s{sn}_{c}.csv")
+            if os.path.exists(f) and os.path.getsize(f) > 0:
+                D[(st, n, sn, c)] = pd.read_csv(f).set_index("seed").sort_index()
+    cands = [c for c in FAC_C if all((st, n, sn, c) in D and list(D[(st, n, sn, c)].index) == seeds
+                                     and D[(st, n, sn, c)][M].notna().all().all() for st, n, sn in cells)]
+    for c in FAC_C:
+        if c not in cands:
+            miss = [k for k in cells if (*k, c) not in D or list(D[(*k, c)].index) != seeds]
+            print(f"  EXCLUDED (incomplete): {c} on {miss[:6]}{' ...' if len(miss) > 6 else ''}")
+    if not cands:
+        return
+    rows, deficit, flags, fails = [], {c: [] for c in cands}, {c: [] for c in cands}, {c: [] for c in cands}
+    for st, n, sn in cells:
+        row = dict(structure=st, n=int(n), s=float(sn))
+        for m in M:
+            best = max(cands, key=lambda c: D[(st, n, sn, c)][m].mean())
+            for c in cands:
+                row[f"{c}:{'rec' if m == 'planted_recovery' else 'uF1'}"] = round(D[(st, n, sn, c)][m].mean(), 3)
+                mm, lo, hi = _ci(D[(st, n, sn, best)][m] - D[(st, n, sn, c)][m]) if c != best else (0.0, 0.0, 0.0)
+                deficit[c].append((mm, (st, n, sn), m))
+                if mm > 0.02 and lo > 0:
+                    flags[c].append((st, n, sn, m, round(mm, 3), round(lo, 3), round(hi, 3)))
+                if mm > 0.05 and lo > 0:
+                    fails[c].append((st, n, sn, m, round(mm, 3), round(lo, 3), round(hi, 3)))
+        row["best_rec"] = round(max(D[(st, n, sn, c)].planted_recovery.mean() for c in cands), 3)
+        rows.append(row)
+    pd.set_option("display.width", 250)
+    print(pd.DataFrame(rows).to_string(index=False))
+    print("\n==== per-factor mean deficit to the cell's best (recovery | union-F1), descriptive")
+    for fac, idx, levels in (("structure", 0, NS_ST), ("n", 1, NS_N), ("noise s", 2, NS_S)):
+        for lv in levels:
+            out = []
+            for c in cands:
+                dr = [d for d, k, m in deficit[c] if k[idx] == lv and m == "planted_recovery"]
+                du = [d for d, k, m in deficit[c] if k[idx] == lv and m == "union_f1"]
+                out.append(f"{c} {np.mean(dr):.3f} | {np.mean(du):.3f}")
+            print(f"  {fac:9s} {lv:5s}  " + "    ".join(out))
+    print("\n==== flags (> 0.02, CI excluding 0) and failures (> 0.05, CI excluding 0): (cell, metric, mean, lo, hi)")
+    for c in cands:
+        w = max(deficit[c])
+        print(f"  {c:9s} worst-case deficit {w[0]:.3f} {w[1]} {w[2]}; flags {len(flags[c])}: {flags[c] or 'none'}")
+        print(f"  {'':9s} failures {len(fails[c])}: {fails[c] or 'none'}")
+    ok = [c for c in cands if not fails[c]]
+    print("\n==== reading (1), method (sec. 50.28)")
+    if ok:
+        pref = [c for c in ok if c in RATIO_SHARED] or ok
+        win = min(pref, key=lambda c: max(deficit[c])[0])
+        print(f"  H1 holds over this range: candidates without failure {ok} -> recommended {win}")
+    else:
+        print("  H2: every candidate fails somewhere. Failure map by factor level (cells with a failure / cells):")
+        for c in cands:
+            for fac, idx, levels in (("structure", 0, NS_ST), ("n", 1, NS_N), ("noise s", 2, NS_S)):
+                cnt = {lv: len({f[:3] for f in fails[c] if f[idx] == lv}) for lv in levels}
+                print(f"    {c:9s} {fac:9s} " + ", ".join(f"{lv}: {cnt[lv]}/{len(cells) // len(levels)}" for lv in levels))
+        for st, n, sn in cells:
+            good = [c for c in cands if not any(f[:3] == (st, n, sn) for f in fails[c])]
+            print(f"    cell {st:4s} n {n:3s} s {sn:3s}: candidates without failure {good}")
+
+    first = lambda s: np.array([float(str(v).split(";")[0]) for v in s if str(v) not in ("nan", "")])
+    print("\n==== where the learned values land (median [10 %, 90 %]; p 1000; n 100 from sec. 50.26, seeds 76-100)")
+    for c, col in (("ratio_sh", "lat_ratio"), ("scale_sh", "lat_sigma2")):
+        for st in NS_ST:
+            for sn in NS_S:
+                out = []
+                for n in ["50", "100", "200", "500"]:
+                    f = (os.path.join(pdir, f"N_{st}_p1000_s{sn}_{c}.csv") if n == "100"
+                         else os.path.join(pdir, f"O_{st}_n{n}_s{sn}_{c}.csv"))
+                    if not os.path.exists(f) or os.path.getsize(f) == 0:
+                        out.append(f"n {n}: -")
+                        continue
+                    v = first(pd.read_csv(f)[col])
+                    out.append(f"n {n}: {np.median(v):.4f} [{np.percentile(v, 10):.4f}, {np.percentile(v, 90):.4f}]")
+                print(f"  {c:9s} {col:10s} {st:4s} s {sn:3s}  " + "   ".join(out))
+
+    print("\n==== reading (2), what the learned ratio follows: log r = a_structure + b log p + c log n")
+    fits = []                                            # (cell key, structure, p, n, log ratio) per fit
+    for st in NS_ST:
+        for sn in NS_S:
+            for n in NS_N:
+                f = os.path.join(pdir, f"O_{st}_n{n}_s{sn}_ratio_sh.csv")
+                if os.path.exists(f) and os.path.getsize(f) > 0:
+                    fits += [((st, "1000", n, sn), st, 1000, int(n), np.log(r)) for r in first(pd.read_csv(f).lat_ratio)]
+            for p in FAC_P:
+                f = os.path.join(pdir, f"N_{st}_p{p}_s{sn}_ratio_sh.csv")
+                if os.path.exists(f) and os.path.getsize(f) > 0:
+                    fits += [((st, p, "100", sn), st, int(p), 100, np.log(r)) for r in first(pd.read_csv(f).lat_ratio)]
+    keys = sorted({k for k, *_ in fits})
+    by = {k: [x for x in fits if x[0] == k] for k in keys}
+
+    def ols(sample):
+        Xd = np.array([[float(st == s) for s in NS_ST] + [np.log(p), np.log(n)] for _, st, p, n, _ in sample])
+        yv = np.array([lr for *_, lr in sample])
+        return np.linalg.lstsq(Xd, yv, rcond=None)[0]
+
+    beta = ols(fits)
+    rng = np.random.default_rng(0)
+    boot = []
+    for _ in range(2000):
+        smp = []
+        for k in keys:
+            g = by[k]
+            smp += [g[i] for i in rng.integers(0, len(g), len(g))]
+        boot.append(ols(smp))
+    boot = np.array(boot)
+    b, c = beta[-2], beta[-1]
+    ci = lambda v: (np.percentile(v, 2.5), np.percentile(v, 97.5))
+    cb, cc, cbc = ci(boot[:, -2]), ci(boot[:, -1]), ci(boot[:, -2] + boot[:, -1])
+    print(f"  {len(fits)} fits in {len(keys)} cells")
+    print(f"  b (log p) {b:+.3f} [{cb[0]:+.3f}, {cb[1]:+.3f}]   c (log n) {c:+.3f} [{cc[0]:+.3f}, {cc[1]:+.3f}]"
+          f"   b + c {b + c:+.3f} [{cbc[0]:+.3f}, {cbc[1]:+.3f}]")
+    near = lambda lohi, v: lohi[0] - 0.1 <= v <= lohi[1] + 0.1       # CI within 0.1 of the prediction
+    hyp = {"p alone (c = 0)": near(cc, 0.0), "p / n (b + c = 0)": near(cbc, 0.0), "noise floor (c = -0.5)": near(cc, -0.5)}
+    for h, v in hyp.items():
+        print(f"    {h:24s} {'consistent' if v else 'excluded'}")
+    held = [h for h, v in hyp.items() if v]
+    print(f"  -> {held[0] if len(held) == 1 else 'unresolved (' + (', '.join(held) or 'none') + ' consistent)'}")
+    cpn = ci(boot[:, -2] - boot[:, -1])                 # added after the one-seed pilot (sec. 50.28), not a priori
+    print(f"  pilot-suggested, not a priori: a function of n * p (b = c): b - c {b - c:+.3f} [{cpn[0]:+.3f}, {cpn[1]:+.3f}]"
+          f" -> {'consistent' if near(cpn, 0.0) else 'excluded'}")
+    print("  model check, per cell: observed median ratio vs fitted (off by > 10 % = misfit)")
+    mis = 0
+    for k in keys:
+        st, p, n, sn = k
+        obs = np.exp(np.median([lr for *_, lr in by[k]]))
+        fit = np.exp(beta[NS_ST.index(st)] + b * np.log(int(p)) + c * np.log(int(n)))
+        off = obs / fit - 1
+        mis += abs(off) > 0.10
+        print(f"    {st:4s} p {p:4s} n {n:3s} s {sn:3s}  observed {obs:.4f}  fitted {fit:.4f}  {off:+.1%}{'  MISFIT' if abs(off) > 0.10 else ''}")
+    print(f"  cells off by > 10 %: {mis} of {len(keys)}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
