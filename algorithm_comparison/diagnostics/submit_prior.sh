@@ -257,7 +257,7 @@ M)
 N)
   RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --y-std --seeds $(seq -s ' ' 76 100)"
   for st in "lat|--generator latent" "equi|--generator equicorr" "dist|--generator distinct"; do
-    for p in 200 1000 5000; do
+    for p in ${2:-200 1000 5000}; do      # optional 2nd argument: only these p (sec. 50.26 rerun after disk full)
       tl=2:00:00; [ $p = 1000 ] && tl=6:00:00; [ $p = 5000 ] && tl=16:00:00
       for sn in 0 0.3 1; do
         for spec in "def|" "scale_sh|--latent prop --latent-shared" "ratio_sh|--latent ratio --latent-noise fixed --latent-shared"; do

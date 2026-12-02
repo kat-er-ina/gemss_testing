@@ -196,7 +196,23 @@ def main():
                          solutions=";".join(",".join(map(str, sorted(s))) for s in ret)))
         print(f"  {a.prior} spike {a.var_spike} t({a.t_df},{a.t_scale}) seed {seed}: union-F1 {uf:.3f} "
               f"planted {np.mean(best):.2f} found {rows[-1]['n_planted_found']} ({secs:.0f}s)", flush=True)
-        pd.DataFrame(rows).to_csv(a.out, index=False)
+        save_rows(rows, a.out)
+    if not save_rows(rows, a.out):
+        raise SystemExit(f"could not write {a.out}")
+
+
+def save_rows(rows, out):
+    """Write all rows so far atomically (temporary file + rename). A failed write (e.g. disk full, sec. 50.26: the
+    in-place rewrite truncated 27 files to 0 bytes) leaves the previous file intact; the run continues and the next
+    seed retries. Returns True on success."""
+    tmp = out + ".tmp"
+    try:
+        pd.DataFrame(rows).to_csv(tmp, index=False)
+        os.replace(tmp, out)
+        return True
+    except OSError as e:
+        print(f"  WARNING: writing {out} failed ({e}); continuing, will retry", flush=True)
+        return False
 
 
 if __name__ == "__main__":
