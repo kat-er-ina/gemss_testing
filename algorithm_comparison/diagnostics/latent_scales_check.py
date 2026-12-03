@@ -7,7 +7,10 @@
 3. WeightFixRunner.lat_terms (widths fixed / prop / free / ratio, noise learned or fixed) vs autograd of an independent
    implementation of the full model log p(y, z, [u], [w]): gradient and Hessian diagonal over the extended latent.
    Then (sec. 50.24) shared scales: K = 1 shared bit-identical to per-component; K = 3 shared scales stay identical.
-4. --optim [T]: the optimiser (widths fixed / prop / free / ratio; ratio also with the noise fixed). K = 1, WeightFixRunner's ngvi updates vs reparameterisation-gradient VI (Adam) on the
+   3c (sec. 50.30): the logistic target (Bernoulli likelihood, sigma fixed at 1), widths ratio / free: lat_terms vs
+   autograd; a learned noise on a logistic target is refused.
+4. --optim [T]: the optimiser (widths fixed / prop / free / ratio; ratio also with the noise fixed; ratio on the
+   logistic target, sec. 50.30). K = 1, WeightFixRunner's ngvi updates vs reparameterisation-gradient VI (Adam) on the
    same ELBO, same start; Polyak-averaged optima must agree (0.25 posterior s.d. per coefficient, 0.1 on the log scales).
 5. --smoke: prior_rq1.py --latent fixed|prop|free, short runs.
 Usage: latent_scales_check.py [--optim [T]] [--smoke OUTDIR]
@@ -19,6 +22,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from gemss.feature_selection.models import StructuredSpikeAndSlabPrior          # noqa: E402
 from gemss.feature_selection.inference import BayesianFeatureSelector           # noqa: E402
 from src.wrappers.weightfix_gemss import sss_scaled_terms, RegressionTarget, make_runner   # noqa: E402
+from src.wrappers.logistic_gemss import LogisticBayesianFeatureSelector                    # noqa: E402
 
 torch.set_default_dtype(torch.float64)
 L2P = math.log(2 * math.pi)
@@ -122,6 +126,36 @@ for width, noise in COMBOS:
     print(f" width {width}, noise {noise}:")
     report("log p", lp, full(x)); report("gradient", gp, ga); report("Hessian diag", Hp, Ha)
 
+print("3c. logistic target (sec. 50.30): lat_terms vs autograd, sigma fixed at 1")
+yb = (X[:, :D] @ np.array([2.0, -1.0, 0.5, 1.5]) + 0.5 * np.random.default_rng(6).normal(size=n) > 0).astype(float)
+for width in ["ratio", "free"]:
+    sel = LogisticBayesianFeatureSelector(n_features=p, n_components=3, X=X, y=yb, prior="sss", sss_sparsity=D,
+                                          var_slab=32.0, var_spike=0.03, batch_size=6, n_iter=10)
+    r = make_runner(sel, "ngvi", step_rule="invL", latent=dict(width=width, noise="fixed"))
+    assert type(r.target).__name__ == "LogisticTarget"
+    r.target.X, r.target.y = r.target.X.double(), r.target.y.double()
+    r.target.colsq = (r.target.X ** 2).sum(0)
+    x = torch.cat([torch.randn(B, p) * 0.5, torch.log(torch.full((B, 1), 0.05)) + 0.3 * torch.randn(B, 1)], 1)
+    lp, gp, Hp, _ = r.lat_terms(x, sup)
+    Xt, yt = r.target.X, r.target.y
+
+    def full_b(q):
+        zq, w = q[:, :p], q[:, p]
+        lg = zq @ Xt.T
+        lik = (yt[None] * lg - torch.nn.functional.softplus(lg)).sum(-1)
+        return sss_ref(zq, w, torch.full_like(w, math.log(32.0)), sup) + lik - 0.5 * ((w - math.log(0.1)) / 2.0) ** 2
+    xx = x.clone().requires_grad_(True)
+    ga, Ha = hess_diag(full_b, xx)
+    print(f" width {width}, noise fixed, logistic:")
+    report("log p", lp, full_b(x)); report("gradient", gp, ga); report("Hessian diag", Hp, Ha)
+try:
+    make_runner(LogisticBayesianFeatureSelector(n_features=p, n_components=3, X=X, y=yb, prior="sss", sss_sparsity=D,
+                                                var_slab=32.0, var_spike=0.03, batch_size=6, n_iter=10),
+                "ngvi", step_rule="invL", latent=dict(width="ratio", noise="learn"))
+    print("  learned noise on a logistic target: NOT refused  FAIL"); ok = False
+except ValueError:
+    print("  learned noise on a logistic target: refused  OK")
+
 print("5. shared scales (one factor for all components)")
 torch.set_default_dtype(torch.float32)
 Xs = np.random.default_rng(3).normal(size=(60, 30)); ys = Xs[:, :3] @ np.array([1.5, -1.0, 2.0]) + 0.4 * np.random.default_rng(4).normal(size=60)
@@ -160,11 +194,18 @@ if "--optim" in sys.argv:
     X = g.normal(size=(n, p)); y = X[:, :D] @ np.array([2.0, -1.5, 1.0]) + 0.5 * g.normal(size=n)
     T = int(sys.argv[sys.argv.index("--optim") + 1]) if len(sys.argv) > sys.argv.index("--optim") + 1 and \
         sys.argv[sys.argv.index("--optim") + 1].isdigit() else 8000
-    for width, noise, tau in [("fixed", "learn", 0.1), ("prop", "learn", 0.1), ("free", "learn", 0.1),
-                              ("ratio", "learn", 0.1), ("ratio", "fixed", 0.1)]:
+    # logistic case (sec. 50.30): labels from a noisier response (s.d. 3), so they are not nearly separable. With the
+    # response above (noise 0.5) the posterior is flat along the separating direction: Adam has not converged at 8000
+    # steps (ngvi's ELBO is higher), and both agree at 32000 (scratch diagnosis, 2026-12-03).
+    ylog = X[:, :D] @ np.array([2.0, -1.5, 1.0]) + 3.0 * np.random.default_rng(8).normal(size=n)
+    yb = (ylog > np.median(ylog)).astype(float)
+    for width, noise, tau, cls in [("fixed", "learn", 0.1, False), ("prop", "learn", 0.1, False),
+                                   ("free", "learn", 0.1, False), ("ratio", "learn", 0.1, False),
+                                   ("ratio", "fixed", 0.1, False), ("ratio", "fixed", 0.1, True)]:
         torch.manual_seed(1)
-        sel = BayesianFeatureSelector(n_features=p, n_components=1, X=X, y=y, prior="sss", sss_sparsity=D,
-                                      var_slab=32.0, var_spike=tau, batch_size=16, n_iter=T)
+        Sel = LogisticBayesianFeatureSelector if cls else BayesianFeatureSelector
+        sel = Sel(n_features=p, n_components=1, X=X, y=yb if cls else y, prior="sss", sss_sparsity=D,
+                  var_slab=32.0, var_spike=tau, batch_size=16, n_iter=T)
         r = make_runner(sel, "ngvi", step_rule="invL", latent=dict(width=width, noise=noise))
         m0, v0 = r.mu[0].clone(), (1.0 / r.prec[0]).clone()
         acc, cnt = torch.zeros_like(m0), 0
@@ -191,7 +232,7 @@ if "--optim" in sys.argv:
         good = bool(dz.max() < 0.25 and dth.max() < 0.1)
         ok &= good
         th = lambda v: " ".join(f"{float(q):.3f}" for q in v[p:])
-        print(f"  {width:5s}/{noise:5s}: theta ngvi [{th(m_ng)}] adam [{th(m_ad)}] ([log sigma^2] [log s or r]); max |dz|/sd "
+        print(f"  {width:5s}/{noise:5s}{' logistic' if cls else ''}: theta ngvi [{th(m_ng)}] adam [{th(m_ad)}] ([log sigma^2] [log s or r]); max |dz|/sd "
               f"{float(dz.max()):.3f}, max |dtheta| {float(dth.max()):.3f}; sd ratio ngvi/adam theta "
               f"[{' '.join(f'{float(a / b):.2f}' for a, b in zip(sd_ng[p:], sd_ad[p:]))}]  {'OK' if good else 'FAIL'}")
 

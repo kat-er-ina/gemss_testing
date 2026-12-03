@@ -78,17 +78,24 @@ def jac(a, b):
     return len(a & b) / len(a | b)
 
 
-def make_data(a, seed):
+def make_data(a, seed, binarize=None):
+    b = a.binarize if binarize is None else binarize
     if a.generator == "latent":
         return generate_overlapping_dataset(
             n_samples=a.n, n_features=a.p, n_solutions=3, sparsity=D, latent_rank=a.rank, overlap=a.overlap,
-            noise_std=0.05, nan_ratio=0.0, binarize=a.binarize, nonlinear=False, noise_dist="gauss", seed=seed)
+            noise_std=0.05, nan_ratio=0.0, binarize=b, nonlinear=False, noise_dist="gauss", seed=seed)
     if a.generator == "equicorr":
         return generate_overlapping_dataset_equicorr(
             n_samples=a.n, n_features=a.p, n_solutions=3, sparsity=D, overlap=a.overlap, noise_std=0.05,
-            nan_ratio=0.0, binarize=a.binarize, nonlinear=False, noise_dist="gauss", seed=seed)
+            nan_ratio=0.0, binarize=b, nonlinear=False, noise_dist="gauss", seed=seed)
     return generate_distinct_solutions(n_samples=a.n, n_features=a.p, n_solutions=3, sparsity=D, noise_std=0.05,
-                                       binarize=a.binarize, seed=seed)
+                                       binarize=b, seed=seed)
+
+
+def binarize_like_generator(y):
+    """Sec. 50.30: the generators' own threshold (hard_data_factory._finalize_response, binary_response_ratio 0.5)."""
+    yp = 1.0 / (1.0 + np.exp(-y))
+    return (yp > np.quantile(yp, 0.5)).astype(float)
 
 
 def lat_cols(a, W, raw, oracle_each, pl):
@@ -136,10 +143,13 @@ def main():
     torch.set_num_threads(1)
     rows = []
     for seed in a.seeds:
-        X, y, truth, planted = make_data(a, seed)
-        if a.y_noise > 0:                               # sec. 50.26: response noise (as tuned_compare R8b)
-            if a.binarize:
-                raise SystemExit("--y-noise: regression only")
+        if a.binarize and a.y_noise > 0:                # sec. 50.30: label noise = response noise before the threshold
+            X, y, truth, planted = make_data(a, seed, binarize=False)
+            y = y + np.random.default_rng(10000 + seed).normal(0.0, a.y_noise * float(np.std(y)), size=len(y))
+            y = binarize_like_generator(y)
+        else:
+            X, y, truth, planted = make_data(a, seed)
+        if a.y_noise > 0 and not a.binarize:            # sec. 50.26: response noise (as tuned_compare R8b)
             y = y + np.random.default_rng(10000 + seed).normal(0.0, a.y_noise * float(np.std(y)), size=len(y))
         y_sd_raw = float(np.std(y))
         if (a.y_std or a.y_mult != 1.0) and a.binarize:

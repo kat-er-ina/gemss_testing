@@ -404,13 +404,18 @@ class WeightFixRunner:
         # shared (sec. 50.24): the latent scales are ONE factor shared by all components (q = q(scales) x mixture over
         # z; the tie mechanism of sec. 27: one draw for all components, mixture-weighted gradient and curvature).
         # tau defaults to the prior's var_spike. Started at sigma^2 = noise_start (GEMSS's 1); sigma^2 kept in
-        # [noise_min, noise_max] = [1e-4, 1e4] (1e2 bound on latent r10, var y ~ 400), s / r in [1e-3, 10]. Regression,
-        # ngvi and GEMSS's sss estimator prior only.
+        # [noise_min, noise_max] = [1e-4, 1e4] (1e2 bound on latent r10, var y ~ 400), s / r in [1e-3, 10]. ngvi and
+        # GEMSS's sss estimator prior only; regression, or (sec. 50.30) the logistic target with the noise fixed at 1.
         self.lat = None
         if latent:
             P = sel.prior if sel is not None else None
-            if estimator != "ngvi" or not isinstance(target, RegressionTarget) or isinstance(target, LogisticTarget):
-                raise ValueError("latent: ngvi on a regression target only")
+            if estimator != "ngvi" or not isinstance(target, RegressionTarget):
+                raise ValueError("latent: ngvi on a regression or logistic target only")
+            if isinstance(target, LogisticTarget) and (latent.get("noise", "learn") != "fixed"
+                                                       or float(latent.get("noise_start", 1.0)) != 1.0):
+                # sec. 50.30: the logit has no noise variance (the logistic scale is 1), so sigma is fixed at 1 and
+                # 'ratio' / 'free' learn the spike s.d. itself on the logit scale
+                raise ValueError("latent on a logistic target: noise must be 'fixed' at noise_start 1")
             if not isinstance(P, StructuredSpikeAndSlabPrior) or getattr(P, "exact", False):
                 raise ValueError("latent: GEMSS's structured spike-and-slab estimator prior only")
             if self.noise or self.eb or self.anneal or self.spike_path or self.tie is not None:
@@ -473,7 +478,8 @@ class WeightFixRunner:
 
     def lat_terms(self, x, sup=None):
         """Sec. 50.18 / 50.24: log p(y, z, scales) of the extended latent x = (z, [u], [w]) (B, p + d), its gradient and
-        Hessian diagonal, closed form. Also returns the coefficient prior's Hessian diagonal (for the 1/L bound)."""
+        Hessian diagonal, closed form. Also returns the coefficient prior's Hessian diagonal (for the 1/L bound).
+        Sec. 50.30: on a logistic target the likelihood is Bernoulli (logits X z) and sigma is fixed at 1."""
         p, L = self.p, self.lat
         z = x[:, :p]
         u, w = self._lat_uw(x)
@@ -481,6 +487,20 @@ class WeightFixRunner:
         om = torch.exp(-u)                                                   # per-draw likelihood weight 1 / sigma^2
         ls, ll = self._lat_scales(u, w)
         lpz, gz, Hz, g_s, g_l, H_ss, H_ll, H_sl = sss_scaled_terms(z, ls, ll, self.sel.prior, sup)
+        if isinstance(tg, LogisticTarget):                                  # sec. 50.30: Bernoulli likelihood, sigma 1
+            yv = tg.y.reshape(1, -1)
+            logits = z @ tg.X.T
+            sg = torch.sigmoid(logits)
+            ll_b = -F.binary_cross_entropy_with_logits(logits, yv.expand_as(logits), reduction="none").sum(-1)
+            lp = lpz + ll_b
+            gth, Hth = [], []
+            if L["iw"] is not None:
+                wm, ws = L["wp"]
+                lp = lp - 0.5 * ((w - wm) / ws) ** 2
+                gth.append(g_s - (w - wm) / ws ** 2); Hth.append(H_ss - 1.0 / ws ** 2)
+            gp = torch.cat([gz + (yv - sg) @ tg.X, torch.stack(gth, 1)], 1)
+            Hp = torch.cat([Hz - (sg * (1 - sg)) @ (tg.X ** 2), torch.stack(Hth, 1)], 1)
+            return lp, gp, Hp, Hz
         res = z @ tg.X.T - tg.y[None]
         rss = (res ** 2).sum(-1)
         N = tg.y.shape[0]

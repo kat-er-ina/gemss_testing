@@ -660,6 +660,23 @@ FAC_C = ["def", "scale_sh", "ratio_sh"]
 
 
 def dfactorial(pdir, *_):
+    _factorial(pdir, "N", list(range(76, 101)), FAC_C, (("ratio_sh", "lat_ratio"), ("scale_sh", "lat_sigma2")), "50.26")
+
+
+CLS_C = ["fix03", "fix10", "ratio_sh"]
+
+
+def dcls(pdir, *_):
+    """Sec. 50.30: classification (Bernoulli likelihood) on the sec. 50.26 factorial: structure {latent r2, equicorr,
+    distinct} x p {200, 1000, 5000} x label noise s {0, 0.3, 1} (response noise s * sd before the generators' median
+    threshold), n 100, candidates fix03 / fix10 (fixed spike s.d. 0.03 / 0.1 on the logit scale) / ratio_sh (the
+    adopted method: sigma fixed at 1, spike s.d. learned and shared), fresh seeds 126-150. Readings fixed before the
+    run: as sec. 50.26 (flag > 0.02, failure > 0.05, each with the CI excluding 0; H1 if some candidate has no failure,
+    adaptive-shared first; otherwise H2 with the failure map)."""
+    _factorial(pdir, "P", list(range(126, 151)), CLS_C, (("ratio_sh", "lat_ratio"),), "50.30")
+
+
+def _factorial(pdir, prefix, seeds, cand_all, learned, sec):
     """Sec. 50.26: factorial structure {latent r2, equicorr, distinct} x p {200, 1000, 5000} x response noise s {0, 0.3,
     1} (27 cells), candidates def / scale_sh / ratio_sh (sec. 50.25) on y / sd(y), fresh seeds 76-100. Readings fixed
     before the run. Per cell and metric (planted recovery, union-F1): deficit to the cell's best candidate (paired).
@@ -668,20 +685,21 @@ def dfactorial(pdir, *_):
     any cell; then the recommended candidate is, among those, adaptive-shared before fixed (sec. 50.24), then the
     smaller worst-case deficit over all cells. Otherwise H2: the failure map by factor level."""
     M = ["planted_recovery", "union_f1"]
-    seeds = list(range(76, 101))
     cells = [(st, p, sn) for st in FAC_ST for p in FAC_P for sn in FAC_S]
     D = {}
     for st, p, sn in cells:
-        for c in FAC_C:
-            f = os.path.join(pdir, f"N_{st}_p{p}_s{sn}_{c}.csv")
+        for c in cand_all:
+            f = os.path.join(pdir, f"{prefix}_{st}_p{p}_s{sn}_{c}.csv")
             if os.path.exists(f) and os.path.getsize(f) > 0:
                 D[(st, p, sn, c)] = pd.read_csv(f).set_index("seed").sort_index()
-    cands = [c for c in FAC_C if all((st, p, sn, c) in D and list(D[(st, p, sn, c)].index) == seeds
-                                     and D[(st, p, sn, c)][M].notna().all().all() for st, p, sn in cells)]
-    for c in FAC_C:
+    cands = [c for c in cand_all if all((st, p, sn, c) in D and list(D[(st, p, sn, c)].index) == seeds
+                                        and D[(st, p, sn, c)][M].notna().all().all() for st, p, sn in cells)]
+    for c in cand_all:
         if c not in cands:
             miss = [k[:3] for k in cells if (*k, c) not in D or list(D[(*k, c)].index) != seeds]
             print(f"  EXCLUDED (incomplete): {c} on {miss[:6]}{' ...' if len(miss) > 6 else ''}")
+    if not cands:
+        return
     rows, deficit, flags, fails = [], {c: [] for c in cands}, {c: [] for c in cands}, {c: [] for c in cands}
     for st, p, sn in cells:
         row = dict(structure=st, p=int(p), s=float(sn))
@@ -710,7 +728,7 @@ def dfactorial(pdir, *_):
             print(f"  {fac:9s} {lv:5s}  " + "    ".join(out))
     print("\n==== where the learned values land (median over seeds [10 %, 90 %]; y / sd(y), so sigma2 is in var(y) units)")
     first = lambda s: np.array([float(str(v).split(";")[0]) for v in s if str(v) not in ("nan", "")])
-    for c, col in (("ratio_sh", "lat_ratio"), ("scale_sh", "lat_sigma2")):
+    for c, col in learned:
         if c not in cands:
             continue
         for st in FAC_ST:
@@ -725,7 +743,7 @@ def dfactorial(pdir, *_):
         w = max(deficit[c])
         print(f"  {c:9s} worst-case deficit {w[0]:.3f} {w[1]} {w[2]}; flags {len(flags[c])}; failures {len(fails[c])}: {fails[c] or 'none'}")
     ok = [c for c in cands if not fails[c]]
-    print("\n==== reading (sec. 50.26)")
+    print(f"\n==== reading (sec. {sec})")
     if ok:
         pref = [c for c in ok if c in RATIO_SHARED] or ok
         win = min(pref, key=lambda c: max(deficit[c])[0])
@@ -899,4 +917,4 @@ def dnsweep(pdir, *_):
 
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
