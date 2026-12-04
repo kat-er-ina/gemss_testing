@@ -307,7 +307,7 @@ Q)
   RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --binarize --p 200 --seeds $(seq -s ' ' 126 150)"
   for st in "lat|--generator latent" "equi|--generator equicorr" "dist|--generator distinct"; do
     for n in ${2:-400 1000}; do           # optional 2nd argument: only these n
-      tl=4:00:00; [ $n = 1000 ] && tl=10:00:00
+      tl=2:00:00                        # pilot: ~5 s per fit at n 1000 (local)
       for sn in 0 0.3 1; do
         for spec in "fix03|--var-spike 0.03" "fix10|--var-spike 0.1" "ratio_sh|--var-spike 0.03 --latent ratio --latent-noise fixed --latent-shared"; do
           t=Q_${st%%|*}_n${n}_s${sn}_${spec%%|*}
