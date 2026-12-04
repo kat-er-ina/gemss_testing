@@ -747,6 +747,92 @@ def dclsn(pdir, *_):
         print(f"  fix03 failures in NS cells: {sorted(f3) or 'none'}")
 
 
+INFO_REG_N = ["25", "50", "100", "400", "1000"]
+
+
+def dinfo(pdir, *_):
+    """Sec. 50.34: is the learned classification spike wide because a binary label carries less information?
+    S_cls_<st>_n<n>_s<s>.csv: ratio_sh on the 27 classification cells at p 200 (n 100 / 400 / 1000), rerun with
+    lat_info = mean_j sum_i w_i x_ij^2 at the fit (w_i = p_i (1 - p_i)). S_reg_<st>_n<n>_s<s>.csv: the adopted
+    regression method (y / sd(y), ratio learned and shared) on the same generator, structure and response noise,
+    n in INFO_REG_N (w_i = 1 / sigma^2). Seeds 126-150. Readings fixed before the run:
+    - check: the classification reruns reproduce the stored ratio_sh fits (P_ / Q_): spike and union-F1 per seed.
+    - regression curve per (structure, noise): median log spike against median log information per n,
+      interpolated piecewise-linearly in log-log; outside the regression range, the end segment is extended and the
+      cell is marked extrapolated.
+    - per classification cell: corrected gap = median over datasets of spike / regression curve at that dataset's
+      information; raw gap = median over datasets of spike / regression spike on the same dataset at the same n
+      (n 100 / 400 / 1000; regression run on the same seeds).
+    - PASS if the corrected gap is within a factor 1.5 (|log gap| <= log 1.5) in at least 22 of the 27 cells
+      (80 %); otherwise FAIL. Reported: how many cells are extrapolated, and the spread of log gaps, raw vs corrected."""
+    seeds = list(range(126, 151))
+    first = lambda v: float(str(v).split(";")[0])
+    rd = lambda f: pd.read_csv(os.path.join(pdir, f)).set_index("seed").sort_index()
+    ok = True
+    C, Rg = {}, {}
+    for st in FAC_ST:
+        for sn in FAC_S:
+            for n in CLSN_N:
+                C[(st, n, sn)] = rd(f"S_cls_{st}_n{n}_s{sn}.csv")
+                old = rd(f"P_{st}_p200_s{sn}_ratio_sh.csv" if n == "100" else f"Q_{st}_n{n}_s{sn}_ratio_sh.csv")
+                a, b = C[(st, n, sn)], old
+                if list(a.index) != seeds or list(b.index) != seeds:
+                    print(f"  INCOMPLETE {st} n {n} s {sn}"); ok = False; continue
+                ds = max(abs(first(x) - first(y)) for x, y in zip(a.lat_ratio, b.lat_ratio))
+                du = float((a.union_f1 - b.union_f1).abs().max())
+                if ds > 1e-6 or du > 1e-9:
+                    print(f"  NOT REPRODUCED {st} n {n} s {sn}: max |d spike| {ds:.2e}, max |d union-F1| {du:.2e}")
+                    ok = False
+            for n in INFO_REG_N:
+                Rg[(st, n, sn)] = rd(f"S_reg_{st}_n{n}_s{sn}.csv")
+    print(f"==== check: classification reruns reproduce the stored fits: {'yes' if ok else 'NO (see above)'}")
+    rows, gaps, raws, extra = [], [], [], 0
+    for st in FAC_ST:
+        for sn in FAC_S:
+            li = np.array([np.log(Rg[(st, n, sn)].lat_info.astype(float)).median() for n in INFO_REG_N])
+            ls = np.array([np.log(Rg[(st, n, sn)].lat_ratio.map(first)).median() for n in INFO_REG_N])
+            o = np.argsort(li); li, ls = li[o], ls[o]
+
+            def curve(x):
+                if x < li[0]:
+                    return ls[0] + (ls[1] - ls[0]) / (li[1] - li[0]) * (x - li[0])
+                if x > li[-1]:
+                    return ls[-1] + (ls[-1] - ls[-2]) / (li[-1] - li[-2]) * (x - li[-1])
+                return float(np.interp(x, li, ls))
+            for n in CLSN_N:
+                c = C[(st, n, sn)]
+                lsc = np.log(c.lat_ratio.map(first).values)
+                lic = np.log(c.lat_info.astype(float).values)
+                g = np.median(lsc - np.array([curve(x) for x in lic]))
+                r = Rg[(st, n, sn)]
+                raw = np.median(lsc - np.log(r.lat_ratio.map(first).values))
+                ex = not (li[0] <= np.median(lic) <= li[-1])
+                extra += ex
+                gaps.append(g); raws.append(raw)
+                rows.append(dict(structure=st, n=int(n), s=float(sn),
+                                 cls_spike=round(float(np.exp(np.median(lsc))), 4),
+                                 wbar=round(float(c.lat_wbar.astype(float).median()), 4),
+                                 cls_info=round(float(np.exp(np.median(lic))), 1),
+                                 reg_spike_same_n=round(float(np.exp(np.median(np.log(r.lat_ratio.map(first).values)))), 4),
+                                 reg_info_same_n=round(float(r.lat_info.astype(float).median()), 1),
+                                 raw_gap=round(float(np.exp(raw)), 2), corrected_gap=round(float(np.exp(g)), 2),
+                                 extrapolated=ex))
+    pd.set_option("display.width", 250)
+    print(pd.DataFrame(rows).to_string(index=False))
+    print("\n==== regression curve (median spike at median information per n)")
+    for st in FAC_ST:
+        for sn in FAC_S:
+            print(f"  {st:4s} s {sn:3s}  " + "   ".join(
+                f"n {n}: I {Rg[(st, n, sn)].lat_info.astype(float).median():.0f}, "
+                f"{np.exp(np.log(Rg[(st, n, sn)].lat_ratio.map(first)).median()):.4f}" for n in INFO_REG_N))
+    g = np.array(gaps); within = int(np.sum(np.abs(g) <= np.log(1.5)))
+    print(f"\n==== spread of log gaps across the 27 cells: raw sd {np.std(raws):.2f} (median gap "
+          f"{np.exp(np.median(raws)):.2f}), corrected sd {np.std(g):.2f} (median gap {np.exp(np.median(g)):.2f}); "
+          f"extrapolated cells {extra}")
+    print(f"==== reading (sec. 50.34): corrected gap within a factor 1.5 in {within} / 27 cells (pass needs 22) -> "
+          f"{'PASS' if within >= 22 else 'FAIL'}")
+
+
 def _factorial(pdir, prefix, seeds, cand_all, learned, sec, mid=("p", FAC_P), fname=None):
     """Sec. 50.26: factorial structure {latent r2, equicorr, distinct} x p {200, 1000, 5000} x response noise s {0, 0.3,
     1} (27 cells), candidates def / scale_sh / ratio_sh (sec. 50.25) on y / sd(y), fresh seeds 76-100. Readings fixed
@@ -993,4 +1079,4 @@ def dnsweep(pdir, *_):
 
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn, "info": dinfo}[mode](sys.argv[1], sys.argv[2], sys.argv[3])

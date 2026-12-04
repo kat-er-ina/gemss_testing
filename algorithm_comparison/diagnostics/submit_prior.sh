@@ -52,7 +52,11 @@
 #   Q   sec. 50.32 classification sample-size sweep (user 2026-12-04: "go"): p 200, structure x n {400, 1000} x label
 #       noise s {0, 0.3, 1}, the sec. 50.30 candidates, seeds 126-150 (n 100 = the P p-200 cells; 54 jobs). At n 400
 #       every cell is separable, at n 1000 five are not (diagnostics/separability.py)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q   (submits only). Results: ~/amvi_compare/results/prior/
+#   S   sec. 50.34 information scaling (user 2026-12-04: "go"): learned spike (ratio_sh) on the 27 classification
+#       cells at p 200 (n 100/400/1000; reruns that save the information at the fit) and the adopted regression
+#       method on the same generator, structure and response noise at n {25, 50, 100, 400, 1000}; seeds 126-150
+#       (72 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -316,6 +320,20 @@ Q)
       done
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q"; exit 1 ;;
+S)
+  RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --latent ratio --latent-noise fixed --latent-shared --p 200 --seeds $(seq -s ' ' 126 150)"
+  for st in "lat|--generator latent" "equi|--generator equicorr" "dist|--generator distinct"; do
+    for sn in 0 0.3 1; do
+      for n in 100 400 1000; do
+        t=S_cls_${st%%|*}_n${n}_s${sn}
+        sub $t 1:00:00 "$HDR; $RQ --binarize ${st#*|} --n $n --y-noise $sn --out $R/$t.csv"
+      done
+      for n in 25 50 100 400 1000; do
+        t=S_reg_${st%%|*}_n${n}_s${sn}
+        sub $t 1:00:00 "$HDR; $RQ --y-std ${st#*|} --n $n --y-noise $sn --out $R/$t.csv"
+      done
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

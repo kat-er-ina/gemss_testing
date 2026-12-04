@@ -111,6 +111,24 @@ def task_data(a, seed):
     return X, y, truth, planted
 
 
+def info_cols(a, W, X):
+    """Sec. 50.34: information per observation and per coefficient at the fit, one formula for both tasks. Weight
+    w_i = p_i (1 - p_i) at each component's mean (logistic; logits X mu_k) or 1 / sigma^2 (regression). lat_wbar =
+    mean_i w_i, lat_info = mean_j sum_i w_i x_ij^2; both alpha-weighted over components. Empty unless --latent."""
+    L = getattr(W, "latent_", None) if a.latent != "none" else None
+    if not L:
+        return dict(lat_wbar="", lat_info="")
+    Xf, mu, al = np.asarray(X, float), np.asarray(W.mu_, float), np.asarray(W.alpha_, float)
+    if a.binarize:
+        pr = 1.0 / (1.0 + np.exp(-(Xf @ mu.T)))                       # (n, K)
+        w = pr * (1.0 - pr)
+    else:
+        w = np.tile(1.0 / np.asarray(L["sigma2"], float), (Xf.shape[0], 1))
+    wbar = float((w.mean(0) * al).sum())
+    info = float((((Xf ** 2).T @ w).mean(0) * al).sum())                # (p, K) -> mean over coefficients
+    return dict(lat_wbar=f"{wbar:.6g}", lat_info=f"{info:.6g}")
+
+
 def lat_cols(a, W, raw, oracle_each, pl):
     """Sec. 50.18 columns (empty strings when --latent none, so all CSVs share the header)."""
     L = getattr(W, "latent_", None) if a.latent != "none" else None
@@ -208,7 +226,7 @@ def main():
                          planted_recovery_raw=float(np.mean(best_raw)),
                          n_planted_found_raw=int(sum(b >= 0.8 for b in best_raw)),
                          share_signal=float(np.mean([len(set(r) & set(truth)) / len(r) for r in ret])) if ret else np.nan,
-                         n_distinct_raw=len(set(raw)), elbo=elbo, fit_seconds=secs, **lat_cols(a, W, raw, oracle_each, pl),
+                         n_distinct_raw=len(set(raw)), elbo=elbo, fit_seconds=secs, **lat_cols(a, W, raw, oracle_each, pl), **info_cols(a, W, X),
                          solutions=";".join(",".join(map(str, sorted(s))) for s in ret)))
         print(f"  {a.prior} spike {a.var_spike} t({a.t_df},{a.t_scale}) seed {seed}: union-F1 {uf:.3f} "
               f"planted {np.mean(best):.2f} found {rows[-1]['n_planted_found']} ({secs:.0f}s)", flush=True)
