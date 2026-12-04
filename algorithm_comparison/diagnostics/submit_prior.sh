@@ -56,7 +56,10 @@
 #       cells at p 200 (n 100/400/1000; reruns that save the information at the fit) and the adopted regression
 #       method on the same generator, structure and response noise at n {25, 50, 100, 400, 1000}; seeds 126-150
 #       (72 jobs)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S   (submits only). Results: ~/amvi_compare/results/prior/
+#   V   sec. 50.36 true-noise test (user 2026-12-04: "go"): the adopted regression method with sigma fixed at the oracle
+#       noise instead of sd(y), p 200, structure x n {100, 400, 1000} x response noise {0.3, 1}, seeds 126-150; the
+#       sigma = sd(y) partners are the S_reg runs (18 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -334,6 +337,16 @@ S)
       done
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S"; exit 1 ;;
+V)
+  RQ="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --latent ratio --latent-noise fixed --latent-shared --latent-noise-start oracle --y-std --p 200 --seeds $(seq -s ' ' 126 150)"
+  for st in "lat|--generator latent" "equi|--generator equicorr" "dist|--generator distinct"; do
+    for sn in 0.3 1; do
+      for n in 100 400 1000; do
+        t=V_reg_${st%%|*}_n${n}_s${sn}
+        sub $t 1:00:00 "$HDR; $RQ ${st#*|} --n $n --y-noise $sn --out $R/$t.csv"
+      done
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

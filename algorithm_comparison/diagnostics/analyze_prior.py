@@ -833,6 +833,54 @@ def dinfo(pdir, *_):
           f"{'PASS' if within >= 22 else 'FAIL'}")
 
 
+ORC_N, ORC_S = ["100", "400", "1000"], ["0.3", "1"]
+
+
+def doracle(pdir, *_):
+    """Sec. 50.36: does the regression method work because sigma = sd(y) overstates the noise? V_reg_<st>_n<n>_s<s>:
+    the adopted regression method (ratio learned and shared) with sigma fixed at the oracle noise (mean OLS residual
+    variance of the planted solutions), against S_reg_* (sigma = sd(y), sec. 50.34) on the same datasets; p 200,
+    n 100 / 400 / 1000, response noise 0.3 / 1, seeds 126-150. Spike width = the absolute spike s.d. (lat_spike, in
+    y / sd(y) units); the ratio r = spike / sigma rises mechanically when sigma falls and is descriptive only.
+    Readings fixed in the brief (before the pilot):
+    (a) widening: median over datasets of spike(oracle) / spike(default) >= 1.5 in at least 15 of 18 cells (80 %);
+    (b) selection drop: union-F1 or planted recovery lower under the oracle, paired 95 % CI excluding 0, in at least
+        9 of 18 cells.
+    SUPPORTED if (a) and (b); NOT SUPPORTED if (a) fails; PARTIAL if (a) holds without (b). Descriptive: Spearman
+    correlation across cells of the widening with the overstatement factor 1 / oracle variance."""
+    from scipy.stats import spearmanr
+    seeds = list(range(126, 151))
+    first = lambda v: float(str(v).split(";")[0])
+    rd = lambda f: pd.read_csv(os.path.join(pdir, f)).set_index("seed").sort_index()
+    rows, widen, drop, facs, wid = [], 0, 0, [], []
+    for st in FAC_ST:
+        for sn in ORC_S:
+            for n in ORC_N:
+                o, d = rd(f"V_reg_{st}_n{n}_s{sn}.csv"), rd(f"S_reg_{st}_n{n}_s{sn}.csv")
+                if list(o.index) != seeds or list(d.index) != seeds:
+                    print(f"  INCOMPLETE {st} n {n} s {sn}"); return
+                so, sd_ = o.lat_spike.map(first), d.lat_spike.map(first)
+                w = float(np.exp(np.median(np.log(so.values / sd_.values))))
+                cu = _ci(d.union_f1 - o.union_f1); cr = _ci(d.planted_recovery - o.planted_recovery)
+                dr = (cu[1] > 0) or (cr[1] > 0)
+                widen += w >= 1.5; drop += dr
+                fac = float(np.median(1.0 / o.oracle_var)); facs.append(fac); wid.append(np.log(w))
+                rows.append(dict(structure=st, n=int(n), s=float(sn), overstatement=round(fac, 1),
+                                 spike_default=round(float(sd_.median()), 4), spike_oracle=round(float(so.median()), 4),
+                                 widening=round(w, 2), ratio_oracle=round(float(o.lat_ratio.map(first).median()), 4),
+                                 uF1_default=round(d.union_f1.mean(), 3), uF1_oracle=round(o.union_f1.mean(), 3),
+                                 uF1_drop=f"{cu[0]:.3f} [{cu[1]:.3f}, {cu[2]:.3f}]",
+                                 rec_drop=f"{cr[0]:.3f} [{cr[1]:.3f}, {cr[2]:.3f}]", selection_drop=dr))
+    pd.set_option("display.width", 250)
+    print(pd.DataFrame(rows).to_string(index=False))
+    rho = spearmanr(facs, wid)
+    print(f"\n==== (a) widening >= 1.5x in {widen} / 18 cells (needs 15); (b) selection drop in {drop} / 18 cells "
+          f"(needs 9); widening vs overstatement: Spearman {rho.statistic:.2f} (p {rho.pvalue:.3f})")
+    verdict = ("SUPPORTED" if widen >= 15 and drop >= 9 else "PARTIAL (widens, selection not lower)" if widen >= 15
+               else "NOT SUPPORTED (the spike does not widen)")
+    print(f"==== reading (sec. 50.36): {verdict}")
+
+
 def _factorial(pdir, prefix, seeds, cand_all, learned, sec, mid=("p", FAC_P), fname=None):
     """Sec. 50.26: factorial structure {latent r2, equicorr, distinct} x p {200, 1000, 5000} x response noise s {0, 0.3,
     1} (27 cells), candidates def / scale_sh / ratio_sh (sec. 50.25) on y / sd(y), fresh seeds 76-100. Readings fixed
@@ -1079,4 +1127,4 @@ def dnsweep(pdir, *_):
 
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn, "info": dinfo}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn, "info": dinfo, "oracle": doracle}[mode](sys.argv[1], sys.argv[2], sys.argv[3])

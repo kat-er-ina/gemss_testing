@@ -134,6 +134,7 @@ def lat_cols(a, W, raw, oracle_each, pl):
     L = getattr(W, "latent_", None) if a.latent != "none" else None
     j = lambda v: ";".join(f"{x:.6g}" for x in v)
     return dict(latent=a.latent, latent_noise=a.latent_noise if L else "", latent_shared=a.latent_shared if L else "",
+                latent_noise_start=a.latent_noise_start if L else "",
                 lat_ratio=j(L["ratio"]) if L else "",
                 lat_sigma2=j(L["sigma2"]) if L else "", lat_sd_log_sigma2=j(L["sd_log_sigma2"]) if L else "",
                 lat_spike=j(L["spike"]) if L else "", lat_alpha=j(L["alpha"]) if L else "",
@@ -163,6 +164,9 @@ def main():
     ap.add_argument("--latent", choices=["none", "fixed", "prop", "free", "ratio"], default="none")
     ap.add_argument("--latent-noise", dest="latent_noise", choices=["learn", "fixed"], default="learn")
     ap.add_argument("--latent-shared", dest="latent_shared", action="store_true")
+    ap.add_argument("--latent-noise-start", dest="latent_noise_start", choices=["unit", "oracle"], default="unit",
+                    help="sec. 50.36: with --latent-noise fixed, sigma^2 = 1 (unit; on y / sd(y) this is var y) or the "
+                         "oracle (mean OLS residual variance of the planted solutions, in the current units of y)")
     ap.add_argument("--y-mult", dest="y_mult", type=float, default=1.0)
     ap.add_argument("--y-std", dest="y_std", action="store_true")
     ap.add_argument("--y-noise", dest="y_noise", type=float, default=0.0)
@@ -197,6 +201,10 @@ def main():
         if a.latent != "none" and a.noise != "unit":
             raise SystemExit("--latent replaces the noise setting: use --noise unit")
         a.latent_opts = None if a.latent == "none" else dict(width=a.latent, noise=a.latent_noise, shared=a.latent_shared)
+        if a.latent_noise_start == "oracle":            # sec. 50.36: sigma fixed at the true noise level
+            if a.latent == "none" or a.latent_noise != "fixed" or a.binarize:
+                raise SystemExit("--latent-noise-start oracle: regression with --latent and --latent-noise fixed only")
+            a.latent_opts["noise_start"] = oracle
         a.init_mu = None
         if a.init == "planted":
             mu = np.zeros((K, P))
