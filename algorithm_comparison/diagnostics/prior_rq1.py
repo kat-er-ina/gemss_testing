@@ -98,6 +98,19 @@ def binarize_like_generator(y):
     return (yp > np.quantile(yp, 0.5)).astype(float)
 
 
+def task_data(a, seed):
+    """X, y (with response or label noise), truth, planted for one seed. Shared with separability.py (sec. 50.32)."""
+    if a.binarize and a.y_noise > 0:                    # sec. 50.30: label noise = response noise before the threshold
+        X, y, truth, planted = make_data(a, seed, binarize=False)
+        y = y + np.random.default_rng(10000 + seed).normal(0.0, a.y_noise * float(np.std(y)), size=len(y))
+        y = binarize_like_generator(y)
+    else:
+        X, y, truth, planted = make_data(a, seed)
+    if a.y_noise > 0 and not a.binarize:                # sec. 50.26: response noise (as tuned_compare R8b)
+        y = y + np.random.default_rng(10000 + seed).normal(0.0, a.y_noise * float(np.std(y)), size=len(y))
+    return X, y, truth, planted
+
+
 def lat_cols(a, W, raw, oracle_each, pl):
     """Sec. 50.18 columns (empty strings when --latent none, so all CSVs share the header)."""
     L = getattr(W, "latent_", None) if a.latent != "none" else None
@@ -143,14 +156,7 @@ def main():
     torch.set_num_threads(1)
     rows = []
     for seed in a.seeds:
-        if a.binarize and a.y_noise > 0:                # sec. 50.30: label noise = response noise before the threshold
-            X, y, truth, planted = make_data(a, seed, binarize=False)
-            y = y + np.random.default_rng(10000 + seed).normal(0.0, a.y_noise * float(np.std(y)), size=len(y))
-            y = binarize_like_generator(y)
-        else:
-            X, y, truth, planted = make_data(a, seed)
-        if a.y_noise > 0 and not a.binarize:            # sec. 50.26: response noise (as tuned_compare R8b)
-            y = y + np.random.default_rng(10000 + seed).normal(0.0, a.y_noise * float(np.std(y)), size=len(y))
+        X, y, truth, planted = task_data(a, seed)
         y_sd_raw = float(np.std(y))
         if (a.y_std or a.y_mult != 1.0) and a.binarize:
             raise SystemExit("--y-mult / --y-std: regression only")

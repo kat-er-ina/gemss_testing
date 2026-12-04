@@ -676,20 +676,95 @@ def dcls(pdir, *_):
     _factorial(pdir, "P", list(range(126, 151)), CLS_C, (("ratio_sh", "lat_ratio"),), "50.30")
 
 
-def _factorial(pdir, prefix, seeds, cand_all, learned, sec):
+CLSN_N = ["100", "400", "1000"]
+
+
+def dclsn(pdir, *_):
+    """Sec. 50.32: classification sample-size sweep at p 200: structure x n {100, 400, 1000} x label noise s {0, 0.3, 1},
+    the sec. 50.30 candidates, seeds 126-150. n 100 = the sec. 50.30 p-200 cells (P_*), n 400 / 1000 = Q_*.
+    Separability of every dataset (diagnostics/separability.py, computed before the run) is read from
+    <pdir>/SEP_p200.csv. Readings fixed before the run:
+    (1) method: the sec. 50.26 rule over all 27 cells, and over the 18 new cells (n 400, 1000).
+    (2) separability: a cell is NS (not separable) if <= 10 % of its datasets are separable, SEP if >= 90 %. In order:
+        'neither'      ratio_sh fails in at least one NS cell: separability does not explain the loss;
+        'sample size'  otherwise, ratio_sh has no failure in any n-1000 cell, separable or not: the loss fades with n;
+        'separability' otherwise, ratio_sh fails in at least one SEP cell at n 1000: same n, so n cannot explain it;
+        anything else: described, no claim.
+    fix03's failures in NS cells are reported (fixed 0.03 not enough where labels are not separable)."""
+    fname = lambda st, n, sn, c: (f"P_{st}_p200_s{sn}_{c}.csv" if n == "100" else f"Q_{st}_n{n}_s{sn}_{c}.csv")
+    cands, fails, deficit = _factorial(pdir, "PQ", list(range(126, 151)), CLS_C, (("ratio_sh", "lat_ratio"),),
+                                       "50.32, all 27 cells", mid=("n", CLSN_N), fname=fname)
+    if not cands:
+        return
+    new = {c: [f for f in fails[c] if f[1] != "100"] for c in cands}
+    ok = [c for c in cands if not new[c]]
+    print(f"\n  over n 400 / 1000 only (18 cells): candidates without failure {ok}; failures "
+          + "; ".join(f"{c} {len(new[c])}" for c in cands))
+    sp = pd.read_csv(os.path.join(pdir, "SEP_p200.csv"))
+    sp["st"] = sp.structure.map({"latent": "lat", "equicorr": "equi", "distinct": "dist"})
+    sp["sk"] = sp.s.map(lambda v: f"{v:g}")
+    frac = sp.groupby(["st", "n", "sk"]).separable.mean()
+    cls = {}
+    for st in FAC_ST:
+        for n in CLSN_N:
+            for sn in FAC_S:
+                f = frac.get((st, int(n), sn), np.nan)
+                cls[(st, n, sn)] = "NS" if f <= 0.1 else ("SEP" if f >= 0.9 else "MIX")
+    print("\n==== separability (share of separable datasets; NS <= 0.1, SEP >= 0.9)")
+    for st in FAC_ST:
+        print(f"  {st:4s} " + "   ".join(f"n {n} s {sn}: {frac.get((st, int(n), sn), np.nan):.2f} {cls[(st, n, sn)]}"
+                                        for n in CLSN_N for sn in FAC_S))
+    print("\n==== mean deficit to the cell's best by separability class at n 1000 (recovery | union-F1), descriptive")
+    for k in ("SEP", "NS", "MIX"):
+        cells = [c3 for c3, v in cls.items() if v == k and c3[1] == "1000"]
+        if not cells:
+            continue
+        out = []
+        for c in cands:
+            dr = [d for d, kk, m in deficit[c] if kk in cells and m == "planted_recovery"]
+            du = [d for d, kk, m in deficit[c] if kk in cells and m == "union_f1"]
+            out.append(f"{c} {np.mean(dr):.3f} | {np.mean(du):.3f}")
+        print(f"  {k:3s} ({len(cells)} cells)  " + "    ".join(out))
+    cell_fail = lambda c: {f[:3] for f in fails.get(c, [])}
+    rf = cell_fail("ratio_sh")
+    ns = [k for k, v in cls.items() if v == "NS"]
+    sep1000 = [k for k, v in cls.items() if v == "SEP" and k[1] == "1000"]
+    print("\n==== reading (2), separability (sec. 50.32)")
+    print(f"  ratio_sh failing cells: {sorted(rf)}")
+    print(f"  NS cells {sorted(ns)}; SEP cells at n 1000 {sorted(sep1000)}")
+    if "ratio_sh" not in cands:
+        print("  ratio_sh incomplete: no reading")
+    elif rf & set(ns):
+        print(f"  'neither': ratio_sh fails in NS cells {sorted(rf & set(ns))}; separability does not explain the loss")
+    elif not any(k[1] == "1000" for k in rf):
+        print("  'sample size': ratio_sh has no failure at n 1000, separable or not; the loss fades with n")
+    elif rf & set(sep1000):
+        print(f"  'separability': no failure in NS cells; fails in SEP cells at n 1000 {sorted(rf & set(sep1000))}")
+    else:
+        print("  other pattern: no claim (see the failing cells above)")
+    if "fix03" in cands:
+        f3 = cell_fail("fix03") & set(ns)
+        print(f"  fix03 failures in NS cells: {sorted(f3) or 'none'}")
+
+
+def _factorial(pdir, prefix, seeds, cand_all, learned, sec, mid=("p", FAC_P), fname=None):
     """Sec. 50.26: factorial structure {latent r2, equicorr, distinct} x p {200, 1000, 5000} x response noise s {0, 0.3,
     1} (27 cells), candidates def / scale_sh / ratio_sh (sec. 50.25) on y / sd(y), fresh seeds 76-100. Readings fixed
     before the run. Per cell and metric (planted recovery, union-F1): deficit to the cell's best candidate (paired).
     FLAG: > 0.02 with the 95 % CI excluding 0 (reported; with 54 comparisons per candidate some are expected by chance).
     FAILURE: > 0.05 with the CI excluding 0 (the reading). H1 holds over this range if some candidate has no failure in
     any cell; then the recommended candidate is, among those, adaptive-shared before fixed (sec. 50.24), then the
-    smaller worst-case deficit over all cells. Otherwise H2: the failure map by factor level."""
+    smaller worst-case deficit over all cells. Otherwise H2: the failure map by factor level.
+    Sec. 50.32: the middle factor can be n instead of p (mid = (name, levels), fname(st, level, s, c) -> file name);
+    returns (candidates, failures, deficits) for readings built on top."""
     M = ["planted_recovery", "union_f1"]
-    cells = [(st, p, sn) for st in FAC_ST for p in FAC_P for sn in FAC_S]
+    mname, mlev = mid
+    fname = fname or (lambda st, p, sn, c: f"{prefix}_{st}_p{p}_s{sn}_{c}.csv")
+    cells = [(st, p, sn) for st in FAC_ST for p in mlev for sn in FAC_S]
     D = {}
     for st, p, sn in cells:
         for c in cand_all:
-            f = os.path.join(pdir, f"{prefix}_{st}_p{p}_s{sn}_{c}.csv")
+            f = os.path.join(pdir, fname(st, p, sn, c))
             if os.path.exists(f) and os.path.getsize(f) > 0:
                 D[(st, p, sn, c)] = pd.read_csv(f).set_index("seed").sort_index()
     cands = [c for c in cand_all if all((st, p, sn, c) in D and list(D[(st, p, sn, c)].index) == seeds
@@ -699,10 +774,10 @@ def _factorial(pdir, prefix, seeds, cand_all, learned, sec):
             miss = [k[:3] for k in cells if (*k, c) not in D or list(D[(*k, c)].index) != seeds]
             print(f"  EXCLUDED (incomplete): {c} on {miss[:6]}{' ...' if len(miss) > 6 else ''}")
     if not cands:
-        return
+        return [], {}, {}
     rows, deficit, flags, fails = [], {c: [] for c in cands}, {c: [] for c in cands}, {c: [] for c in cands}
     for st, p, sn in cells:
-        row = dict(structure=st, p=int(p), s=float(sn))
+        row = {"structure": st, mname: int(p), "s": float(sn)}
         for m in M:
             best = max(cands, key=lambda c: D[(st, p, sn, c)][m].mean())
             for c in cands:
@@ -718,7 +793,7 @@ def _factorial(pdir, prefix, seeds, cand_all, learned, sec):
     pd.set_option("display.width", 250)
     print(pd.DataFrame(rows).to_string(index=False))
     print("\n==== per-factor mean deficit to the cell's best (recovery | union-F1), descriptive")
-    for fac, idx, levels in (("structure", 0, FAC_ST), ("p", 1, FAC_P), ("noise s", 2, FAC_S)):
+    for fac, idx, levels in (("structure", 0, FAC_ST), (mname, 1, mlev), ("noise s", 2, FAC_S)):
         for lv in levels:
             out = []
             for c in cands:
@@ -734,9 +809,9 @@ def _factorial(pdir, prefix, seeds, cand_all, learned, sec):
         for st in FAC_ST:
             for sn in FAC_S:
                 out = []
-                for p in FAC_P:
+                for p in mlev:
                     v = first(D[(st, p, sn, c)][col])
-                    out.append(f"p {p}: {np.median(v):.4f} [{np.percentile(v, 10):.4f}, {np.percentile(v, 90):.4f}]")
+                    out.append(f"{mname} {p}: {np.median(v):.4f} [{np.percentile(v, 10):.4f}, {np.percentile(v, 90):.4f}]")
                 print(f"  {c:9s} {col:10s} {st:4s} s {sn:3s}  " + "   ".join(out))
     print("\n==== flags (> 0.02, CI excluding 0) and failures (> 0.05, CI excluding 0)")
     for c in cands:
@@ -751,12 +826,13 @@ def _factorial(pdir, prefix, seeds, cand_all, learned, sec):
     else:
         print("  H2: every candidate fails somewhere. Failure map by factor level (cells with a failure / cells):")
         for c in cands:
-            for fac, idx, levels in (("structure", 0, FAC_ST), ("p", 1, FAC_P), ("noise s", 2, FAC_S)):
+            for fac, idx, levels in (("structure", 0, FAC_ST), (mname, 1, mlev), ("noise s", 2, FAC_S)):
                 cnt = {lv: len({f[:3] for f in fails[c] if f[idx] == lv}) for lv in levels}
                 print(f"    {c:9s} {fac:9s} " + ", ".join(f"{lv}: {cnt[lv]}/9" for lv in levels))
         for st, p, sn in cells:
             good = [c for c in cands if not any(f[:3] == (st, p, sn) for f in fails[c])]
-            print(f"    cell {st:4s} p {p:4s} s {sn:3s}: candidates without failure {good}")
+            print(f"    cell {st:4s} {mname} {p:4s} s {sn:3s}: candidates without failure {good}")
+    return cands, fails, deficit
 
 
 NS_ST, NS_N, NS_S = ["lat", "equi", "dist"], ["50", "200", "500"], ["0.3", "1"]
@@ -917,4 +993,4 @@ def dnsweep(pdir, *_):
 
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
