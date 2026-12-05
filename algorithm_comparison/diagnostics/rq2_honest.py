@@ -23,6 +23,10 @@ behind the published numbers; GEMSS_default) and the outlier rule the paper's te
 |mu_j - mean(mu)| > 2.5 x mean absolute deviation, gemss.postprocessing.outliers.detect_outlier_features).
 Datasets: diabetes, preterm (the table) and pcos (PCOS diagnosis; negative control, no signal per sec. 43).
 
+Sec. 50.39 (stage 3 with the adopted classification default; user 2026-12-05: "go") adds the method F3J_03: the joint
+natural-gradient fit (WeightFixGEMSSWrapper 'ngvi', 1/L step rule), Bernoulli likelihood, sss estimator prior with
+spike s.d. 0.03, otherwise GEMSS_HP (slab 32, 6000 steps), K 12, top-D readout, as realdata_pairs.py F3J --var-spike 0.03.
+
 Usage: rq2_honest.py --dataset diabetes --method GEMSS_default --rep 0 --out x.csv
        (rep r: outer folds StratifiedKFold(5, shuffle, random_state=r); rep 0 = the paper's folds; method seed r)
 """
@@ -36,6 +40,7 @@ warnings.filterwarnings("ignore")
 import run_rq3_clean as rq3                       # noqa: E402
 from d_select import real_data                    # noqa: E402
 from ensemble_parity import cluster_supports      # noqa: E402
+from src.wrappers.weightfix_gemss import WeightFixGEMSSWrapper   # noqa: E402
 from gemss.postprocessing import result_modeling as rm          # noqa: E402
 from gemss.postprocessing.outliers import detect_outlier_features   # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
@@ -54,8 +59,11 @@ def wf1(y, p):
 def fit_method(method, X, y, seed):
     """Returns {variant: list of raw supports}."""
     torch.manual_seed(seed); np.random.seed(seed)
-    fac = rq3.factories(K, D)[method]
-    w = fac()
+    if method == "F3J_03":                              # sec. 50.39: the adopted classification default
+        w = WeightFixGEMSSWrapper("classification", "ngvi", n_components=K, sparsity=D,
+                                  estimator_opts=dict(step_rule="invL"), **dict(rq3.GEMSS_HP, var_spike=0.03))
+    else:
+        w = rq3.factories(K, D)[method]()
     sols = w.fit(X, y)
     out = {method: [tuple(sorted(s["support"])) for s in sols.values() if s.get("support")]}
     if method == "GEMSS_default":
@@ -100,7 +108,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", required=True, choices=["diabetes", "preterm", "pcos"])
     ap.add_argument("--method", required=True, choices=["GEMSS_default", "RandLasso_ensemble", "EnumLasso",
-                                                        "Masking_logistic", "ALFESE_mi", "BBSSL"])
+                                                        "Masking_logistic", "ALFESE_mi", "BBSSL", "F3J_03"])
     ap.add_argument("--rep", type=int, default=0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()

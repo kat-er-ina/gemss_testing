@@ -6,6 +6,8 @@
 #      replicates 1-20 split in two jobs (four for PCOS X with F3Ens); all D in one job.
 #   U  SuSiE: real (L 10) and semi (L 10 / 20), one job each.
 # Submits only. Results: ~/amvi_compare/results/dselect/   Argument U: SuSiE jobs only; P: PCOS-X F3Ens semi jobs only.
+# Argument R03 (sec. 50.39 stage 2, user 2026-12-05: "go"): the R jobs at the adopted classification default, spike 0.03
+#   (F3J and F3Ens), results ~/amvi_compare/results/dselect03/R_*.csv (64 jobs; analyze_dselect.py real <dir> unchanged).
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -30,6 +32,13 @@ ONLY=${1:-all}
 for ds in diabetes preterm pcos arabidopsis; do for arm in F3J F3Ens; do for D in 1 2 3 4 5 7 10 15; do
   t=R_${ds}_${arm}_D$D
   sub $t 4:00:00 4G "$HDR; $PY real --dataset $ds --arm $arm --D $D --reps 5 --full-seeds 1 2 3 4 5 --out $R/$t.csv"
+done; done; done
+}
+[ "$ONLY" = R03 ] && {
+R3=$BASE/results/dselect03; mkdir -p $R3
+for ds in diabetes preterm pcos arabidopsis; do for arm in F3J F3Ens; do for D in 1 2 3 4 5 7 10 15; do
+  t=R_${ds}_${arm}_D$D
+  sub R03_${t#R_} 4:00:00 4G "$HDR; $PY real --dataset $ds --arm $arm --D $D --reps 5 --full-seeds 1 2 3 4 5 --var-spike 0.03 --out $R3/$t.csv"
 done; done; done
 }
 semi() {  # semi X ARM PART REPS
