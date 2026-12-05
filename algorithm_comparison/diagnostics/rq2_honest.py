@@ -56,8 +56,12 @@ def wf1(y, p):
     return float(f1_score(y, p, average="weighted"))
 
 
+LAST_WRAPPER = None      # sec. 50.41: the last fitted wrapper (core_padding.py reads its component means)
+
+
 def fit_method(method, X, y, seed):
     """Returns {variant: list of raw supports}."""
+    global LAST_WRAPPER
     torch.manual_seed(seed); np.random.seed(seed)
     if method == "F3J_03":                              # sec. 50.39: the adopted classification default
         w = WeightFixGEMSSWrapper("classification", "ngvi", n_components=K, sparsity=D,
@@ -65,6 +69,7 @@ def fit_method(method, X, y, seed):
     else:
         w = rq3.factories(K, D)[method]()
     sols = w.fit(X, y)
+    LAST_WRAPPER = w
     out = {method: [tuple(sorted(s["support"])) for s in sols.values() if s.get("support")]}
     if method == "GEMSS_default":
         mu = np.asarray(w.mu_, float)
