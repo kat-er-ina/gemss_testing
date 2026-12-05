@@ -59,7 +59,14 @@
 #   V   sec. 50.36 true-noise test (user 2026-12-04: "go"): the adopted regression method with sigma fixed at the oracle
 #       noise instead of sd(y), p 200, structure x n {100, 400, 1000} x response noise {0.3, 1}, seeds 126-150; the
 #       sigma = sd(y) partners are the S_reg runs (18 jobs)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V   (submits only). Results: ~/amvi_compare/results/prior/
+#   W   sec. 50.38 joint vs independent fits under the adopted defaults (user 2026-12-05: "go"): the 45 regression
+#       cells of N and O (adopted method: learned ratio shared, sigma = sd y; independent arm: 12 fits, each with its
+#       own learned ratio) and the 45 classification cells of P and Q (fixed spike 0.03, Bernoulli; both arms), fresh
+#       seeds 151-175, arms F3J / F3Ens (prior_rq1.py --arm; 180 jobs)
+#   WR  sec. 50.38 real data: diabetes D {10, 7}, preterm D {10, 2}, arabidopsis D 10 (D 7 / 2 = the sec. 43 choices,
+#       not re-chosen), spike 0.03, 1/L step rule, torch seeds 1-20, arms F3J / F3Ens (realdata_pairs.py; 10 jobs).
+#       Needs ~/amvi_compare/gemss (data) as submit_real.sh
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -347,6 +354,47 @@ V)
       done
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V"; exit 1 ;;
+W)
+  SEEDS=$(seq -s ' ' 151 175)
+  RR="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --y-std --latent ratio --latent-noise fixed --seeds $SEEDS"
+  RC="../.venv/bin/python diagnostics/prior_rq1.py --prior mc --var-spike 0.03 --binarize --seeds $SEEDS"
+  # cells "n p noise-levels time": regression = N (n 100, p 200/1000/5000) + O (p 1000, n 50/200/500);
+  # classification = P (n 100, p 200/1000/5000) + Q (p 200, n 400/1000)
+  for st in "lat|--generator latent" "equi|--generator equicorr" "dist|--generator distinct"; do
+    for task in reg cls; do
+      if [ $task = reg ]; then
+        CELLS=("100 200 0,0.3,1 2:00:00" "100 1000 0,0.3,1 6:00:00" "100 5000 0,0.3,1 16:00:00"
+               "50 1000 0.3,1 3:00:00" "200 1000 0.3,1 3:00:00" "500 1000 0.3,1 3:00:00")
+      else
+        CELLS=("100 200 0,0.3,1 2:00:00" "100 1000 0,0.3,1 6:00:00" "100 5000 0,0.3,1 16:00:00"
+               "400 200 0,0.3,1 2:00:00" "1000 200 0,0.3,1 2:00:00")
+      fi
+      for cell in "${CELLS[@]}"; do
+        read n p sns tl <<< "$cell"
+        for sn in ${sns//,/ }; do
+          for arm in F3J F3Ens; do
+            t=W_${task}_${st%%|*}_n${n}_p${p}_s${sn}_${arm}
+            if [ $task = reg ]; then
+              ex="$RR"; [ $arm = F3J ] && ex="$ex --latent-shared"
+            else
+              ex="$RC"
+            fi
+            sub $t $tl "$HDR; $ex ${st#*|} --n $n --p $p --y-noise $sn --arm $arm --out $R/$t.csv"
+          done
+        done
+      done
+    done
+  done ;;
+WR)
+  [ -d $BASE/gemss/data/preprocessed_datasets ] || { echo "missing $BASE/gemss (git clone the gemss repo there)"; exit 1; }
+  RP="../.venv/bin/python diagnostics/realdata_pairs.py --var-spike 0.03 --step-rule invL --seeds $(seq -s ' ' 1 20)"
+  for dd in "diabetes 10" "diabetes 7" "preterm 10" "preterm 2" "arabidopsis 10"; do
+    read ds dsz <<< "$dd"
+    for arm in F3J F3Ens; do
+      t=WR_${ds}_D${dsz}_$arm
+      sub $t 8:00:00 "$HDR; $RP --dataset $ds --arm $arm -D $dsz --out $R/$t.csv"
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

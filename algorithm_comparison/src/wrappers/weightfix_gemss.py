@@ -406,11 +406,15 @@ class WeightFixRunner:
         # tau defaults to the prior's var_spike. Started at sigma^2 = noise_start (GEMSS's 1); sigma^2 kept in
         # [noise_min, noise_max] = [1e-4, 1e4] (1e2 bound on latent r10, var y ~ 400), s / r in [1e-3, 10]. ngvi and
         # GEMSS's sss estimator prior only; regression, or (sec. 50.30) the logistic target with the noise fixed at 1.
+        # Sec. 50.38: also ngvi_dec (K independent fits, own-component log q), each component with its own (unshared)
+        # latent scales, so that the joint fit can be compared with independent fits of the same model.
         self.lat = None
         if latent:
             P = sel.prior if sel is not None else None
-            if estimator != "ngvi" or not isinstance(target, RegressionTarget):
-                raise ValueError("latent: ngvi on a regression or logistic target only")
+            if estimator not in ("ngvi", "ngvi_dec") or not isinstance(target, RegressionTarget):
+                raise ValueError("latent: ngvi / ngvi_dec on a regression or logistic target only")
+            if estimator == "ngvi_dec" and latent.get("shared", False):
+                raise ValueError("latent: ngvi_dec fits are independent; a shared scale would couple them")
             if isinstance(target, LogisticTarget) and (latent.get("noise", "learn") != "fixed"
                                                        or float(latent.get("noise_start", 1.0)) != 1.0):
                 # sec. 50.30: the logit has no noise variance (the logistic scale is 1), so sigma is fixed at 1 and
@@ -534,7 +538,13 @@ class WeightFixRunner:
         if L["shared"]:                                                      # one draw of the shared scales
             eps[:, :, p:] = eps[:1, :, p:]
         x = (self.mu[:, None, :] + eps * var.sqrt()[:, None, :]).reshape(K * n, p + d)
-        lq, gq, Hq, _ = logq_terms(x, self.mu, var, la)
+        if self.est == "ngvi_dec":                                           # sec. 50.38: own component only
+            c = torch.arange(K, device=var.device).repeat_interleave(n)
+            dx, vc = x - self.mu[c], var[c]
+            lq = la[c] - 0.5 * (torch.log(2 * torch.pi * vc) + dx ** 2 / vc).sum(-1)
+            gq, Hq = -dx / vc, -1.0 / vc
+        else:
+            lq, gq, Hq, _ = logq_terms(x, self.mu, var, la)
         lp, gp, Hp, Hz = self.lat_terms(x)
         tg = self.target
         h = (lq - lp).view(K, n).mean(1)

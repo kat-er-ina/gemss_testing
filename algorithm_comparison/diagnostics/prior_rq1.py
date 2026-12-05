@@ -56,6 +56,11 @@ Sec. 50.24 (learned prior-to-noise ratio, shared vs per-component; user 2026-12-
 Sec. 50.26 (factorial; user 2026-12-01: "go for factorial design") adds
   --y-noise s              response noise N(0, (s * sd(clean y))^2) added to y before any scaling, drawn from
                            default_rng(10000 + seed) (the same draw as tuned_compare.py R8b); recorded as y_noise
+
+Sec. 50.38 (joint vs independent fits under the adopted defaults; user 2026-12-05: "go") adds
+  --arm F3J|F3Ens          the joint fit (default) or K independent fits of the same model (d_select.fit_arm, ARMS of
+                           realdata_pairs.py: ngvi_dec, 16 draws per component); with --latent each independent fit
+                           learns its own scales (--latent-shared is refused); recorded as arm
 """
 import argparse, os, sys, time
 import numpy as np, pandas as pd, torch
@@ -170,6 +175,7 @@ def main():
     ap.add_argument("--y-mult", dest="y_mult", type=float, default=1.0)
     ap.add_argument("--y-std", dest="y_std", action="store_true")
     ap.add_argument("--y-noise", dest="y_noise", type=float, default=0.0)
+    ap.add_argument("--arm", choices=["F3J", "F3Ens"], default="F3J", help="sec. 50.38")
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 26)))
     ap.add_argument("--n-iter", dest="n_iter", type=int, default=None)
     ap.add_argument("--out", required=True)
@@ -211,7 +217,7 @@ def main():
             for k in range(K):
                 mu[k, pl[k % len(pl)]] = ols[k % len(pl)].coef_
             a.init_mu = mu
-        raw, _, elbo, secs = ds.fit_arm(X, y, task, "F3J", D, seed, K, M, a.n_iter, a)
+        raw, _, elbo, secs = ds.fit_arm(X, y, task, a.arm, D, seed, K, M, a.n_iter, a)
         sols = cluster_supports(raw, P, M, D)
         uf = calculate_metrics(sols, set(truth), P)["F1_Score"]
         ret = [v["support"] for v in sols.values() if v.get("support")]
@@ -235,7 +241,7 @@ def main():
                          n_planted_found_raw=int(sum(b >= 0.8 for b in best_raw)),
                          share_signal=float(np.mean([len(set(r) & set(truth)) / len(r) for r in ret])) if ret else np.nan,
                          n_distinct_raw=len(set(raw)), elbo=elbo, fit_seconds=secs, **lat_cols(a, W, raw, oracle_each, pl), **info_cols(a, W, X),
-                         solutions=";".join(",".join(map(str, sorted(s))) for s in ret)))
+                         solutions=";".join(",".join(map(str, sorted(s))) for s in ret), arm=a.arm))
         print(f"  {a.prior} spike {a.var_spike} t({a.t_df},{a.t_scale}) seed {seed}: union-F1 {uf:.3f} "
               f"planted {np.mean(best):.2f} found {rows[-1]['n_planted_found']} ({secs:.0f}s)", flush=True)
         save_rows(rows, a.out)

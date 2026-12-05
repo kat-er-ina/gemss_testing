@@ -1,6 +1,8 @@
 """Plan sec. 50: the prior as a design choice — semi-synthetic screen (F3J, full-data fits, D in {S, 10}).
 
-Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide|units|ratio|factorial]
+Usage: analyze_prior.py <prior dir> <dselect dir> <exact dir> [pilot|stage1|rq1|bench|diag|temper|baselines|map|confirm|latent|decide|units|ratio|factorial|...|jointens]
+  jointens  sec. 50.38: joint vs independent fits under the adopted defaults (W_*.csv, WR_*.csv); readings in the
+            function's docstring.
   pilot   Student-t pilot (T_*.csv; diabetes X, S 1/3/5, replicates 1-10) vs the sss estimator (sec. 46 S_* rows) and
           the exact sss (sec. 47 X32_* rows) on the same replicates; applies the reading fixed in sec. 50.
   stage1  stage 1a (P_*.csv, Student-t grid PT_*.csv) plus the two spike-0.1 sss variants from secs. 46-47.
@@ -1125,6 +1127,77 @@ def dnsweep(pdir, *_):
     print(f"  cells off by > 10 %: {mis} of {len(keys)}")
 
 
+JE_SEEDS = list(range(151, 176))
+JE_STRUCT = {"latent": "lat", "equicorr": "equi", "distinct": "dist"}
+
+
+def djointens(pdir, *_):
+    """Sec. 50.38: joint fit (F3J) vs 12 independent fits of the same model (F3Ens) under the adopted defaults, fresh
+    seeds 151-175 (W_*.csv), and on real data (WR_*.csv). Readings fixed in the brief (user 2026-12-05: "go"):
+    synthetic, per cell: paired union-F1 J - Ens; edge = mean >= +0.02 with the 95 % CI excluding 0, loss = mean <= -0.02
+    with the CI excluding 0. Per task: HOLDS if edges in >= half of the cells and losses in <= 1; DROPPED (a stated
+    boundary) if edges in < a quarter; otherwise RESTRICTED to the named edge cells.
+    Real data, per dataset and D: HOLDS if solutions after clustering J - Ens >= +3 with the CI excluding 0 and the mean
+    end-model F1 difference within 0.02 (|paired mean| <= 0.02)."""
+    d = load(pdir, "W_*.csv")
+    if len(d):
+        d["cell"] = (d.generator.map(JE_STRUCT) + " n" + d.n.astype(str) + " p" + d.p.astype(str)
+                     + " s" + d.y_noise.map(lambda v: f"{v:g}"))
+        for task, g in d.groupby("task"):
+            print(f"\n== {task}: J - Ens per cell (union-F1, planted recovery, distinct raw supports of 12); "
+                  "* = 95 % CI excludes 0")
+            out, edges, losses, incomplete = [], [], [], []
+            for cell, gc in sorted(g.groupby("cell"), key=lambda kv: kv[0]):
+                v = {m: gc.pivot_table(index="seed", columns="arm", values=m) for m in
+                     ("union_f1", "planted_recovery", "n_distinct_raw")}
+                if not {"F3J", "F3Ens"} <= set(v["union_f1"].columns):
+                    incomplete.append(f"{cell} (one arm missing)"); continue
+                pr = v["union_f1"].dropna()
+                if len(pr) < len(JE_SEEDS):
+                    incomplete.append(f"{cell} ({len(pr)} paired seeds)")
+                if len(pr) < 2:
+                    continue
+                m, lo, hi = _ci(pr["F3J"] - pr["F3Ens"])
+                tag = "EDGE" if (m >= 0.02 and lo > 0) else ("LOSS" if (m <= -0.02 and hi < 0) else "")
+                (edges if tag == "EDGE" else losses if tag == "LOSS" else []).append(cell)
+                pdiff = (v["planted_recovery"]["F3J"] - v["planted_recovery"]["F3Ens"]).dropna()
+                out.append(dict(cell=cell, seeds=len(pr), uF1_J=pr["F3J"].mean(), uF1_Ens=pr["F3Ens"].mean(),
+                                dF1=f"{m:+.3f} [{lo:+.3f}, {hi:+.3f}]", reading=tag,
+                                rec_J=v["planted_recovery"]["F3J"].mean(), rec_Ens=v["planted_recovery"]["F3Ens"].mean(),
+                                dRec=short(pdiff), distinct_J=v["n_distinct_raw"]["F3J"].mean(),
+                                distinct_Ens=v["n_distinct_raw"]["F3Ens"].mean()))
+            print(pd.DataFrame(out).round(3).to_string(index=False))
+            nc = len(out)
+            if incomplete:
+                print(f"  INCOMPLETE: {', '.join(incomplete)}")
+            print(f"  cells {nc}: edges {len(edges)}, losses {len(losses)}")
+            if len(edges) >= nc / 2 and len(losses) <= 1:
+                verdict = "HOLDS"
+            elif len(edges) < nc / 4:
+                verdict = "DROPPED (stated boundary)"
+            else:
+                verdict = "RESTRICTED to the edge cells: " + ", ".join(edges)
+            print(f"  -> {task}: {verdict}" + (f"; losses in: {', '.join(losses)}" if losses else ""))
+    r = load(pdir, "WR_*.csv")
+    if len(r):
+        print("\n== real data: J - Ens per dataset and D (paired over torch seeds); * = 95 % CI excludes 0")
+        for (ds, D_), g in r.groupby(["dataset", "D"]):
+            v = {m: g.pivot_table(index="seed", columns="arm", values=m) for m in
+                 ("nsol", "n_distinct_raw", "f1_mean", "f1_best", "f1_min")}
+            if not {"F3J", "F3Ens"} <= set(v["nsol"].columns):
+                print(f"  {ds} D {D_}: one arm missing"); continue
+            dn = (v["nsol"]["F3J"] - v["nsol"]["F3Ens"]).dropna()
+            df1 = (v["f1_mean"]["F3J"] - v["f1_mean"]["F3Ens"]).dropna()
+            m, lo, hi = _ci(dn)
+            f1m = df1.mean() if len(df1) else np.nan
+            ok = m >= 3 and lo > 0 and abs(f1m) <= 0.02
+            print(f"  {ds} D {D_} ({len(dn)} seeds): solutions J {v['nsol']['F3J'].mean():.1f} / Ens "
+                  f"{v['nsol']['F3Ens'].mean():.1f}, diff {m:+.2f} [{lo:+.2f}, {hi:+.2f}]; distinct raw J "
+                  f"{v['n_distinct_raw']['F3J'].mean():.1f} / Ens {v['n_distinct_raw']['F3Ens'].mean():.1f}; "
+                  f"F1 mean J - Ens {short(df1)}, best {short((v['f1_best']['F3J'] - v['f1_best']['F3Ens']).dropna())}, "
+                  f"worst {short((v['f1_min']['F3J'] - v['f1_min']['F3Ens']).dropna())} -> {'HOLDS' if ok else 'does not hold'}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn, "info": dinfo, "oracle": doracle}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn, "info": dinfo, "oracle": doracle, "jointens": djointens}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
