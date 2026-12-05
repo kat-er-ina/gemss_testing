@@ -27,6 +27,17 @@ union of paddings); association percentiles; pad_share_of_diff.
 
 Usage: core_padding.py fit --dataset diabetes --method GEMSS_default --seeds 1 .. 10 --out x.csv
        core_padding.py analyze --dir <dir with CP_*.csv>
+
+Sec. 50.43 (why at most one coefficient per component outside the spike on real data; user 2026-12-05: "go"):
+  core_padding.py count --dataset diabetes --prior mc|exact|ss --var-spike s --labels real|semi --seeds ... --out x.csv
+  F3J classification fits (d_select.fit_arm: ngvi, Bernoulli, 1/L, K 12, D 10, slab 32) with the prior and spike given;
+  labels 'real' (the dataset's labels, one fit per torch seed) or 'semi' (one replicate per seed: S = 5 effect columns
+  drawn uniformly among non-constant columns of the standardised X, b_j ~ N(0, 1) rescaled so that the sample variance
+  of X b is 4, y ~ Bernoulli(sigmoid(X b)); data seed (dataset code, 50043, replicate); torch seed = replicate).
+  Per component: the number of coefficients outside the spike, |mu_j| >= the crossover of the equal-weight spike and
+  slab densities (s.d. s and 32; 0.040 / 0.112 / 0.340 at s 0.01 / 0.03 / 0.1); on semi labels also the planted effects
+  found among them (the effect column or a near-duplicate, |r| >= 0.9). Component means saved to <out>.npz.
+  core_padding.py count-analyze --dir <dir with CC_*.csv>   (readings in count_analyze's docstring)
 """
 import argparse, glob, itertools, os, sys, time
 import numpy as np, pandas as pd
@@ -190,16 +201,121 @@ def analyze_mode(a):
                   f"union of paddings {jp:.2f} (size {np.mean([len(u) for u in up]):.1f})")
 
 
+XCODE = dict(diabetes=1, preterm=3)
+SLAB = 32.0
+
+
+def crossover(s, v=SLAB):
+    """|z| where the equal-weight Gaussian spike (s.d. s) and slab (s.d. v) densities cross."""
+    return float(s * v * np.sqrt(2 * np.log(v / s) / (v ** 2 - s ** 2)))
+
+
+def semi_labels(X, dataset, rep, S=5, signal_var=4.0):
+    """Sec. 50.43: logistic labels with S planted effects on the real X (standardised). Returns y, effect columns, b."""
+    rng = np.random.default_rng((XCODE[dataset], 50043, rep))
+    ok = np.flatnonzero(X.std(0) > 0)
+    eff = np.sort(rng.choice(ok, S, replace=False))
+    b = rng.normal(0.0, 1.0, S)
+    eta = X[:, eff] @ b
+    c = np.sqrt(signal_var / eta.var())
+    b, eta = b * c, eta * c
+    y = (rng.random(X.shape[0]) < 1.0 / (1.0 + np.exp(-eta))).astype(float)
+    return y, eff, b
+
+
+def count_mode(a):
+    import d_select as ds
+    from d_select import real_data
+    from sklearn.preprocessing import StandardScaler
+    df, y_real, _ = real_data(a.dataset)
+    X = np.nan_to_num(StandardScaler().fit_transform(df.values.astype(float)))
+    n, p = X.shape
+    R = np.nan_to_num(np.corrcoef(X, rowvar=False)) if a.labels == "semi" else None
+    spec = argparse.Namespace(prior=a.prior, var_spike=a.var_spike, var_slab=None, t_df=3.0, t_scale=1.0, t_eb="none")
+    thr = crossover(a.var_spike)
+    rows, mus = [], {}
+    for seed in a.seeds:
+        if a.labels == "semi":
+            y, eff, b = semi_labels(X, a.dataset, seed)
+        else:
+            y, eff, b = y_real, np.array([], int), np.array([])
+        raw, _, elbo, secs = ds.fit_arm(X, y, "classification", "F3J", D, seed, K, M, None, spec)
+        w = ds.LAST_WRAPPER
+        mu = np.asarray(w.mu_, float); al = np.asarray(w.alpha_, float); al = al / al.sum()
+        mus[f"seed{seed}"] = mu
+        cnt = (np.abs(mu) >= thr).sum(1)
+        found = []
+        for k in range(mu.shape[0]):
+            out_k = np.flatnonzero(np.abs(mu[k]) >= thr)
+            found.append(int(sum(any(abs(R[e, j]) >= 0.9 for j in out_k) for e in eff)) if len(eff) else 0)
+        found_union = int(sum(any(abs(R[e, j]) >= 0.9 for k in range(mu.shape[0])
+                                  for j in np.flatnonzero(np.abs(mu[k]) >= thr)) for e in eff)) if len(eff) else 0
+        rows.append(dict(dataset=a.dataset, labels=a.labels, prior=a.prior, var_spike=a.var_spike, crossover=thr,
+                         seed=seed, n=n, p=p, median_count=float(np.median(cnt)), mean_count=float(cnt.mean()),
+                         wmean_count=float((al * cnt).sum()), share0=float(np.mean(cnt == 0)),
+                         share1=float(np.mean(cnt == 1)), share2plus=float(np.mean(cnt >= 2)),
+                         share3plus=float(np.mean(cnt >= 3)), max_count=int(cnt.max()),
+                         counts=";".join(map(str, cnt)), alpha=";".join(f"{v:.4g}" for v in al),
+                         planted=";".join(map(str, eff)), planted_b=";".join(f"{v:.4g}" for v in b),
+                         planted_found_median=float(np.median(found)) if len(eff) else np.nan,
+                         planted_found_max=int(max(found)) if len(eff) else np.nan,
+                         planted_found_union=found_union if len(eff) else np.nan,
+                         top_abs_mu=float(np.abs(mu).max()), elbo=elbo, fit_seconds=secs))
+        print(f"  {a.dataset} {a.labels} {a.prior} spike {a.var_spike} seed {seed}: count median {np.median(cnt):.1f} "
+              f"mean {cnt.mean():.2f} max {cnt.max()}"
+              + (f" planted found median {np.median(found):.1f} union {found_union}" if len(eff) else "")
+              + f" ({secs:.0f}s)", flush=True)
+        pd.DataFrame(rows).to_csv(a.out, index=False)
+        np.savez_compressed(a.out.replace(".csv", ".npz"), **mus)
+
+
+def count_analyze(a):
+    """Sec. 50.43 readings (fixed before the run; COMPARISON_PLAN sec. 50.43). Statistic: per fit the median over the
+    12 components of the count outside the spike; per cell the median over fits (real: 5 seeds; semi: 10 replicates).
+      PRIOR_d        at spike 0.03 (the adopted default): max(exact, ss) - mc >= 2 on the semi labels of X_d AND on the
+                     real labels of d
+      RIDGE_d        shipped prior (mc), real labels of d: count(spike 0.01) - count(spike 0.1) >= 1
+      INFORMATION_d  at spike 0.03: every prior >= 3 on the semi labels of X_d, and every prior <= 1.5 on the real labels
+    More than one can hold; none -> the logistic likelihood itself (next: the 0/1-regression contrast)."""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 30)
+    d = pd.concat([pd.read_csv(f) for f in glob.glob(os.path.join(a.dir, "CC_*.csv")) if os.path.getsize(f) > 0],
+                  ignore_index=True)
+    cell = d.groupby(["dataset", "labels", "prior", "var_spike"])
+    tab = cell.agg(fits=("seed", "size"), count=("median_count", "median"), mean_count=("mean_count", "mean"),
+                   share0=("share0", "mean"), share1=("share1", "mean"), share2plus=("share2plus", "mean"),
+                   share3plus=("share3plus", "mean"), max_count=("max_count", "median"),
+                   found_median=("planted_found_median", "median"), found_union=("planted_found_union", "mean"),
+                   top_mu=("top_abs_mu", "median"), secs=("fit_seconds", "median")).reset_index()
+    print(tab.round(3).to_string(index=False))
+    c = {(r.dataset, r.labels, r.prior, r.var_spike): r["count"] for _, r in tab.iterrows()}
+    g = lambda *k: c.get(k, np.nan)
+    for ds_ in sorted(d.dataset.unique()):
+        alt = lambda lab: np.nanmax([g(ds_, lab, "exact", 0.03), g(ds_, lab, "ss", 0.03)]) - g(ds_, lab, "mc", 0.03)
+        prior = alt("semi") >= 2 and alt("real") >= 2
+        ridge = g(ds_, "real", "mc", 0.01) - g(ds_, "real", "mc", 0.1) >= 1
+        info = (all(g(ds_, "semi", pr, 0.03) >= 3 for pr in ("mc", "exact", "ss"))
+                and all(g(ds_, "real", pr, 0.03) <= 1.5 for pr in ("mc", "exact", "ss")))
+        print(f"\n  {ds_}: PRIOR {'holds' if prior else 'no'} (alt - shipped at 0.03: semi {alt('semi'):+.1f}, real "
+              f"{alt('real'):+.1f}); RIDGE {'holds' if ridge else 'no'} (shipped, real: 0.01 {g(ds_, 'real', 'mc', 0.01)} "
+              f"vs 0.1 {g(ds_, 'real', 'mc', 0.1)}); INFORMATION {'holds' if info else 'no'} (semi at 0.03: "
+              + ", ".join(f"{pr} {g(ds_, 'semi', pr, 0.03)}" for pr in ("mc", "exact", "ss")) + "; real: "
+              + ", ".join(f"{pr} {g(ds_, 'real', pr, 0.03)}" for pr in ("mc", "exact", "ss")) + ")"
+              + ("  -> none: the logistic likelihood itself" if not (prior or ridge or info) else ""))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["fit", "analyze"])
+    ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
     ap.add_argument("--out")
     ap.add_argument("--dir")
+    ap.add_argument("--prior", choices=["mc", "exact", "ss"], default="mc", help="sec. 50.43")
+    ap.add_argument("--var-spike", dest="var_spike", type=float, default=0.03, help="sec. 50.43")
+    ap.add_argument("--labels", choices=["real", "semi"], default="real", help="sec. 50.43")
     a = ap.parse_args()
-    fit_mode(a) if a.mode == "fit" else analyze_mode(a)
+    {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":

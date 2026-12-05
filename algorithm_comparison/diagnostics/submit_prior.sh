@@ -66,7 +66,11 @@
 #   WR  sec. 50.38 real data: diabetes D {10, 7}, preterm D {10, 2}, arabidopsis D 10 (D 7 / 2 = the sec. 43 choices,
 #       not re-chosen), spike 0.03, 1/L step rule, torch seeds 1-20, arms F3J / F3Ens (realdata_pairs.py; 10 jobs).
 #       Needs ~/amvi_compare/gemss (data) as submit_real.sh
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR   (submits only). Results: ~/amvi_compare/results/prior/
+#   CC  sec. 50.43 why at most one coefficient per component outside the spike on real data (user 2026-12-05: "go"):
+#       core_padding.py count, prior {mc, exact, ss} x spike {0.01, 0.03, 0.1} x {diabetes, preterm} x labels
+#       {real (torch seeds 1-5), semi (5 planted effects, replicates 1-10)}; results ~/amvi_compare/results/core_count/
+#       (36 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -395,6 +399,17 @@ WR)
       sub $t 8:00:00 "$HDR; $RP --dataset $ds --arm $arm -D $dsz --out $R/$t.csv"
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR"; exit 1 ;;
+CC)
+  [ -d $BASE/gemss/data/preprocessed_datasets ] || { echo "missing $BASE/gemss (git clone the gemss repo there)"; exit 1; }
+  RC=$BASE/results/core_count; mkdir -p $RC
+  CP="../.venv/bin/python diagnostics/core_padding.py count"
+  for ds in diabetes preterm; do for pr in mc exact ss; do for sp in 0.01 0.03 0.1; do
+    tl=2:00:00; [ $pr = exact ] && tl=4:00:00          # exact: ~1 min per fit locally at p 487
+    t=CC_${ds}_real_${pr}_$sp
+    sub $t $tl "$HDR; $CP --dataset $ds --prior $pr --var-spike $sp --labels real --seeds 1 2 3 4 5 --out $RC/$t.csv"
+    t=CC_${ds}_semi_${pr}_$sp
+    sub $t $tl "$HDR; $CP --dataset $ds --prior $pr --var-spike $sp --labels semi --seeds $(seq -s ' ' 1 10) --out $RC/$t.csv"
+  done; done; done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"
