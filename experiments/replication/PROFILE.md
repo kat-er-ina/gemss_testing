@@ -1,7 +1,7 @@
 # Replication profile — GEMSS comparison (gemss_testing)
 
 This file **belongs to the project**. It was created from the `replicate` skill's template (2026-12-06) and is edited
-here, never in the skill. Status: **PROPOSED, awaiting the user's acceptance** — no claim is written before that.
+here, never in the skill. Status: **ACCEPTED by the user 2026-12-06 ("accept"), as proposed.**
 
 | # | Slot | This project |
 |---|---|---|
