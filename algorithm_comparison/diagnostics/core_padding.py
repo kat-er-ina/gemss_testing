@@ -235,6 +235,10 @@ def count_mode(a):
                               t_eb="none", supports_coeff=a.supports_coeff)
     slab = a.var_slab or SLAB
     thr = crossover(a.var_spike, slab)
+    if a.prior == "ssl":                                # sec. 50.48: built as 'ss', then replaced by the SSL prior
+        from src.wrappers.ssl_prior import SSLPrior
+        spec.prior, spec.ssl = "ss", dict(lam0=a.ssl_lam0, lam1=a.ssl_lam1, eps_rel=a.ssl_eps_rel)
+        thr = SSLPrior(p, a.ssl_lam0, a.ssl_lam1, D / p, a.ssl_eps_rel).crossover()
     rows, mus = [], {}
     for seed in a.seeds:
         if a.labels == "semi":
@@ -255,6 +259,8 @@ def count_mode(a):
         pad = np.clip(D - cnt, 0, D) / D                  # sec. 50.47: share of the top-D list inside the spike
         rows.append(dict(dataset=a.dataset, labels=a.labels, prior=a.prior, var_spike=a.var_spike, crossover=thr,
                          supports=int(round(100 * (a.supports_coeff or 1.0))), var_slab=slab,
+                         ssl_lam0=a.ssl_lam0 if a.prior == "ssl" else np.nan,
+                         ssl_lam1=a.ssl_lam1 if a.prior == "ssl" else np.nan,
                          padding_share=float(np.median(pad)), max_abs_mu=float(np.abs(mu).max()),
                          seed=seed, n=n, p=p, median_count=float(np.median(cnt)), mean_count=float(cnt.mean()),
                          wmean_count=float((al * cnt).sum()), share0=float(np.mean(cnt == 0)),
@@ -350,7 +356,11 @@ def battery(d):
         d["padding_share"] = np.nan
     d["padding_share"] = d["padding_share"].fillna(
         d["counts"].map(lambda c: float(np.median(np.clip(D - np.array(str(c).split(";"), int), 0, D) / D))))
-    return d.groupby(["dataset", "labels", "prior", "var_spike", "var_slab"]).agg(
+    for c in ("ssl_lam0", "ssl_lam1"):
+        if c not in d:
+            d[c] = np.nan
+        d[c] = d[c].fillna(-1)
+    return d.groupby(["dataset", "labels", "prior", "var_spike", "var_slab", "ssl_lam0", "ssl_lam1"]).agg(
         fits=("seed", "size"), R1_count=("median_count", "median"), R1_share2=("share2plus", "mean"),
         R2_padding=("padding_share", "median"), R3_max_mu=("top_abs_mu", "median"),
         found_union=("planted_found_union", "mean"), secs=("fit_seconds", "median")).reset_index()
@@ -391,15 +401,59 @@ def slab_analyze(a):
                       + f" -> {'PASSES' if any(ok for _, ok in res) else 'FAILS'}")
 
 
+def scorecard(t, ref):
+    """Sec. 50.48: the table's columns as pass / fail per setting (cells of battery() grouped over dataset and labels).
+    R1 share of components with >= 2 outside the spike >= 0.25, R2 median padding share <= 0.5, R3 median max|mu| <= 5,
+    each on the real labels of both datasets; Q semi-synthetic planted union >= the reference's - 0.5 on both datasets."""
+    out = []
+    keys = ["prior", "var_spike", "var_slab", "ssl_lam0", "ssl_lam1"]
+    for k, g in t.groupby(keys):
+        r = {(x.dataset, x.labels): x for _, x in g.iterrows()}
+        real = [r[(ds_, "real")] for ds_ in ("diabetes", "preterm") if (ds_, "real") in r]
+        semi = {ds_: r[(ds_, "semi")] for ds_ in ("diabetes", "preterm") if (ds_, "semi") in r}
+        full = len(real) == 2 and len(semi) == 2
+        R1 = full and all(x.R1_share2 >= 0.25 for x in real)
+        R2 = full and all(x.R2_padding <= 0.5 for x in real)
+        R3 = full and all(x.R3_max_mu <= 5 for x in real)
+        Q = full and all(semi[ds_].found_union >= ref.get(ds_, np.inf) - 0.5 for ds_ in semi)
+        out.append(dict(zip(keys, k), complete=full, R1=R1, R2=R2, R3=R3, Q=Q, all_four=R1 and R2 and R3 and Q))
+    return pd.DataFrame(out)
+
+
+def ssl_analyze(a):
+    """Sec. 50.48 readings (fixed before the run; COMPARISON_PLAN sec. 50.48). The SSL settings (CL_*) through the battery
+    and the scorecard; reference for Q = the shipped prior at spike 0.03, slab 32 (CC_*_mc_0.03).
+      D PASSES  if some (lam0, lam1) passes all four columns (R1, R2, R3, Q); otherwise report which columns fail."""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 30)
+    fs = glob.glob(os.path.join(a.dir, "CC_*_mc_0.03.csv")) + glob.glob(os.path.join(a.dir, "CL_*.csv"))
+    d = pd.concat([pd.read_csv(f) for f in fs if os.path.getsize(f) > 0], ignore_index=True)
+    if "supports" in d:
+        d = d[d["supports"].fillna(100) == 100]
+    t = battery(d)
+    print(t.round(3).to_string(index=False))
+    sh = t[(t.prior == "mc") & (t.labels == "semi")]
+    ref = {r.dataset: r.found_union for _, r in sh.iterrows()}
+    sc = scorecard(t, ref)
+    print(sc.to_string(index=False))
+    ssl = sc[sc.prior == "ssl"]
+    print(f"\n  -> D {'PASSES' if ssl.all_four.any() else 'does not pass'}"
+          + (f" (settings passing all four: {ssl[ssl.all_four][['ssl_lam0', 'ssl_lam1']].values.tolist()})"
+             if ssl.all_four.any() else ""))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze"])
+    ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze",
+                                     "ssl-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
     ap.add_argument("--out")
     ap.add_argument("--dir")
-    ap.add_argument("--prior", choices=["mc", "exact", "ss"], default="mc", help="sec. 50.43")
+    ap.add_argument("--prior", choices=["mc", "exact", "ss", "ssl"], default="mc", help="sec. 50.43; ssl: sec. 50.48")
+    ap.add_argument("--ssl-lam0", dest="ssl_lam0", type=float, default=47.1, help="sec. 50.48: SSL spike rate")
+    ap.add_argument("--ssl-lam1", dest="ssl_lam1", type=float, default=1.0, help="sec. 50.48: SSL slab rate")
+    ap.add_argument("--ssl-eps-rel", dest="ssl_eps_rel", type=float, default=1.0, help="sec. 50.48: smoothing x 1/lam0 (1.0: 0.1 froze the 1/L steps, see the plan)")
     ap.add_argument("--var-spike", dest="var_spike", type=float, default=0.03, help="sec. 50.43")
     ap.add_argument("--labels", choices=["real", "semi"], default="real", help="sec. 50.43")
     ap.add_argument("--supports-coeff", dest="supports_coeff", type=float, default=None,
@@ -408,7 +462,7 @@ def main():
     ap.add_argument("--var-slab", dest="var_slab", type=float, default=None, help="sec. 50.47: slab s.d. (default 32)")
     a = ap.parse_args()
     {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
-     "supports-analyze": supports_analyze, "slab-analyze": slab_analyze}[a.mode](a)
+     "supports-analyze": supports_analyze, "slab-analyze": slab_analyze, "ssl-analyze": ssl_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":

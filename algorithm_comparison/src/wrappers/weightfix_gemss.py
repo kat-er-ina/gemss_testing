@@ -183,6 +183,8 @@ class RegressionTarget(Target):
         P = self.prior
         if getattr(P, "exact", False):                # plan sec. 47: exact structured spike-and-slab density
             return P.terms(z)
+        if getattr(P, "closed_form", False):          # plan sec. 50.48: priors with their own closed-form terms (SSL)
+            return P.terms(z)
         if isinstance(P, SpikeAndSlabPrior):          # p_j = w1 N(z; 0, s1) + w2 N(z; 0, s2), s = s.d.
             s1, s2, w1, w2 = P.var_slab, P.var_spike, P.w_slab, P.w_spike
             # weights may be per-coordinate tensors (plan sec. 24: Gaussian-nuisance control, slab weight 0 on
@@ -895,11 +897,13 @@ class WeightFixGEMSSWrapper(MechanismGEMSSWrapper):
 
     def __init__(self, task: str = "regression", estimator: str = "strat", n_components: int = 6,
                  sparsity: int = 5, estimator_opts: Optional[Dict[str, Any]] = None, exact_sss: bool = False,
-                 init_mu: Optional[np.ndarray] = None, **kwargs: Any) -> None:
+                 init_mu: Optional[np.ndarray] = None, ssl_prior: Optional[Dict[str, Any]] = None,
+                 **kwargs: Any) -> None:
         if task not in ("regression", "classification"):
             raise ValueError(f"weightfix estimators: unknown task {task}")
         super().__init__(task, "joint", n_components, sparsity, **kwargs)
         self.exact_sss = exact_sss                  # plan sec. 47: exact sss density instead of GEMSS's estimator
+        self.ssl_prior = dict(ssl_prior) if ssl_prior else None     # plan sec. 50.48: spike-and-slab LASSO prior
         self.init_mu = init_mu                      # plan sec. 50.8: start the component means here (K, p)
         self.estimator, self.estimator_opts = estimator, dict(estimator_opts or {})
 
@@ -914,6 +918,9 @@ class WeightFixGEMSSWrapper(MechanismGEMSSWrapper):
         if self.exact_sss:
             from .exact_sss import make_exact
             make_exact(sel)
+        if self.ssl_prior:
+            from .ssl_prior import make_ssl
+            make_ssl(sel, **self.ssl_prior)
         if self.init_mu is not None:
             with torch.no_grad():
                 sel.mixture.mu.copy_(torch.as_tensor(self.init_mu, dtype=sel.mixture.mu.dtype))

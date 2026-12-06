@@ -76,7 +76,9 @@
 #   CE  sec. 50.47 slab width (option E; user 2026-12-06: "cheap tests first ... run tests for all columns"): priors
 #       {mc, exact, ss} x slab s.d. {3, 1} at spike 0.03, plus exact at spike 0.01; the CC data; slab 32 = the CC runs
 #       (32 jobs)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE   (submits only). Results: ~/amvi_compare/results/prior/
+#   CL  sec. 50.48 spike-and-slab LASSO prior (option D): lam0 {47.1, 141.4} (Laplace spike s.d. 0.03 / 0.01) x lam1 {1, 0.1}
+#       (slab s.d. 1.4 / 14), theta = D / p, kink smoothed at the spike scale (eps = 1 / lam0); the CC data (16 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -441,6 +443,16 @@ CE)
       sub $t $tl "$HDR; $CP --dataset $ds --prior $pr --var-spike $sp --var-slab $sl --labels semi --seeds $(seq -s ' ' 1 10) --out $RC/$t.csv"
     done
   done; done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE"; exit 1 ;;
+CL)
+  [ -d $BASE/gemss/data/preprocessed_datasets ] || { echo "missing $BASE/gemss (git clone the gemss repo there)"; exit 1; }
+  RC=$BASE/results/core_count; mkdir -p $RC
+  CP="../.venv/bin/python diagnostics/core_padding.py count --prior ssl --ssl-eps-rel 1.0"
+  for ds in diabetes preterm; do for l0 in 47.1 141.4; do for l1 in 1 0.1; do
+    t=CL_${ds}_real_l0${l0}_l1${l1}
+    sub $t 2:00:00 "$HDR; $CP --dataset $ds --ssl-lam0 $l0 --ssl-lam1 $l1 --labels real --seeds 1 2 3 4 5 --out $RC/$t.csv"
+    t=CL_${ds}_semi_l0${l0}_l1${l1}
+    sub $t 2:00:00 "$HDR; $CP --dataset $ds --ssl-lam0 $l0 --ssl-lam1 $l1 --labels semi --seeds $(seq -s ' ' 1 10) --out $RC/$t.csv"
+  done; done; done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"
