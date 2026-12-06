@@ -80,7 +80,11 @@
 #       (slab s.d. 1.4 / 14), theta = D / p, kink smoothed at the spike scale (eps = 1 / lam0); the CC data (16 jobs)
 #   CW  sec. 50.51 slab sweep for the per-coordinate priors (user 2026-12-06: "go"): ss at spike 0.03 x slab {0.5, 2} and at
 #       spike 0.01 x slab {0.5, 1, 2}; SSL lam0 {47.1, 141.4} x lam1 {0.5, 2}; the CC data (36 jobs)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW   (submits only). Results: ~/amvi_compare/results/prior/
+#   SH  sec. 50.53 shootout of the untested options (user 2026-12-06: "go"): classification (real + semi labels) and a
+#       regression arm (semireg labels) on the CC X matrices; ours: MOM slab tau {0.5, 1} (small start), plus in regression
+#       the adopted default, ss 0.03/1, SSL 141.4/{1, 2}; references: susieR, sparsevb, amvi (regression, sigma parity /
+#       oracle), L0 gates (42 jobs). Needs sparsevb in ~/R/lib-4.2.1 and the amvi repository in ~/amvi_compare
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW|SH   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -471,6 +475,38 @@ CW)
       sub $t 2:00:00 "$HDR; $CP --dataset $ds --prior ssl --ssl-eps-rel 1.0 --ssl-lam0 $l0 --ssl-lam1 $l1 --labels $lab --seeds $SD --out $RC/$t.csv"
     done; done
   done; done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW"; exit 1 ;;
+SH)
+  [ -d $BASE/gemss/data/preprocessed_datasets ] || { echo "missing $BASE/gemss (git clone the gemss repo there)"; exit 1; }
+  RC=$BASE/results/core_count; mkdir -p $RC
+  CP="../.venv/bin/python diagnostics/core_padding.py count"
+  SO="../.venv/bin/python diagnostics/shootout.py"
+  RH="$HDR; . /etc/profile >/dev/null 2>&1; type module >/dev/null 2>&1 || . /opt/ohpc/admin/lmod/lmod/init/bash; \
+export MODULEPATH=/opt/ohpc/pub/modulefiles; module load R/4.2.1-foss-2022a; export R_LIBS_USER=\$HOME/R/lib-4.2.1; \
+command -v Rscript || exit 3; unset PYTHONPATH"
+  for ds in diabetes preterm; do
+    for lab in real semi semireg; do
+      case $lab in real) SD="1 2 3 4 5" ;; *) SD="$(seq -s ' ' 1 10)" ;; esac
+      for tau in 0.5 1; do
+        t=SH_${ds}_${lab}_mom_tau$tau
+        sub $t 2:00:00 "$HDR; $CP --dataset $ds --prior mom --var-spike 0.03 --mom-tau $tau --init-sd 0.01 --labels $lab --seeds $SD --out $RC/$t.csv"
+      done
+      for m in susie sparsevb; do
+        t=SH_${ds}_${lab}_$m
+        sub $t 2:00:00 "$RH; $SO --method $m --dataset $ds --labels $lab --seeds $SD --out $RC/$t.csv"
+      done
+      t=SH_${ds}_${lab}_l0
+      sub $t 2:00:00 "$HDR; $SO --method l0 --dataset $ds --labels $lab --seeds $SD --out $RC/$t.csv"
+    done
+    SD="$(seq -s ' ' 1 10)"
+    sub SH_${ds}_semireg_adopted 2:00:00 "$HDR; $CP --dataset $ds --prior adopted --var-spike 0.03 --labels semireg --seeds $SD --out $RC/SH_${ds}_semireg_adopted.csv"
+    sub SH_${ds}_semireg_ss 2:00:00 "$HDR; $CP --dataset $ds --prior ss --var-spike 0.03 --var-slab 1 --labels semireg --seeds $SD --out $RC/SH_${ds}_semireg_ss.csv"
+    for l1 in 1 2; do
+      sub SH_${ds}_semireg_ssl_l1$l1 2:00:00 "$HDR; $CP --dataset $ds --prior ssl --ssl-eps-rel 1.0 --ssl-lam0 141.4 --ssl-lam1 $l1 --labels semireg --seeds $SD --out $RC/SH_${ds}_semireg_ssl_l1$l1.csv"
+    done
+    for sg in parity oracle; do
+      sub SH_${ds}_semireg_amvi_$sg 4:00:00 "$HDR; $SO --method amvi --amvi-sigma $sg --dataset $ds --labels semireg --seeds $SD --out $RC/SH_${ds}_semireg_amvi_$sg.csv"
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW|SH"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

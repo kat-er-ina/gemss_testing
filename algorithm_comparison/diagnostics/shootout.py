@@ -1,0 +1,188 @@
+"""Plan sec. 50.53: cheap shootout of the untested options (sec. 50.46) through the battery, with reference
+implementations run as they are (not vendored).
+
+Methods
+  susie     susieR::susie, L 10, defaults (Gaussian likelihood; on the 0/1 labels for classification, as sec. 41).
+            Solution = one feature per credible set (susie_get_cs, defaults): count = number of credible sets; union =
+            all credible-set members (the candidate features of the alternatives); max |coef| = susie's coefficients.
+  sparsevb  sparsevb::svb.fit (Ray, Szabo & Clara; CRAN, GPL-3), family logistic / linear, Laplace slab, defaults
+            (intercept FALSE, X standardised). One solution: features with inclusion probability gamma > 0.5.
+  amvi      Li et al. (2026) adaptive mixture VI, their package run from its repository (no licence: run, never
+            vendor), regression only, tau 1, omega D / p, sigma 1 ('parity': GEMSS's sigma = sd(y)) or the true noise
+            s.d. sqrt(1/5) on the standardised y ('oracle'). Per component: features with inclusion probability >= 0.5.
+  l0        hard-concrete L0 gates (Louizos et al. 2018; beta 2/3, gamma -0.1, zeta 1.1), our minimal implementation:
+            Bernoulli or Gaussian (sigma 1) likelihood + log(p/D - 1) per expected open gate (the prior log-odds of
+            theta = D/p) + w^2 / 2 (slab s.d. 1), Adam lr 0.05, 3000 full-batch steps, 12 restarts. Per restart:
+            features whose deterministic gate min(1, max(0, sigmoid(log a)(zeta - gamma) + gamma)) is > 0.
+Data: core_padding's labels (real / semi / semireg) on the standardised X of diabetes or preterm.
+Rows: the battery columns of core_padding count (per-solution counts, union, planted found with near-duplicates
+|r| >= 0.9, max |coef|, padding 0 by construction).
+Usage: shootout.py --method susie|sparsevb|amvi|l0 --dataset diabetes --labels real|semi|semireg --seeds ... --out x.csv
+       [--amvi-sigma parity|oracle] [--amvi-src DIR] [--rscript Rscript]
+"""
+import argparse, math, os, subprocess, sys, tempfile, time
+import numpy as np, pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
+for q in (ROOT, HERE, os.path.join(ROOT, "scripts")):
+    sys.path.insert(0, q)
+import core_padding as cp                                   # noqa: E402
+
+D, K_L0 = 10, 12
+
+R_SUSIE = r"""
+a <- commandArgs(TRUE); X <- as.matrix(read.csv(a[1], header = FALSE)); y <- scan(a[2], quiet = TRUE)
+suppressMessages(library(susieR)); f <- susie(X, y, L = 10)
+cs <- susie_get_cs(f, X = X)$cs
+writeLines(format(coef(f)[-1], digits = 10), file.path(a[3], "coef.txt"))
+writeLines(if (length(cs)) sapply(cs, function(v) paste(v, collapse = " ")) else character(0), file.path(a[3], "cs.txt"))
+"""
+R_SPARSEVB = r"""
+a <- commandArgs(TRUE); X <- as.matrix(read.csv(a[1], header = FALSE)); y <- scan(a[2], quiet = TRUE)
+suppressMessages(library(sparsevb)); set.seed(as.integer(a[5]))
+f <- svb.fit(X, y, family = a[4], slab = "laplace")
+writeLines(format(f$mu, digits = 10), file.path(a[3], "mu.txt"))
+writeLines(format(f$gamma, digits = 10), file.path(a[3], "gamma.txt"))
+"""
+
+
+def run_r(script, X, y, extra, rscript):
+    with tempfile.TemporaryDirectory() as td:
+        np.savetxt(os.path.join(td, "X.csv"), X, delimiter=",", fmt="%.10g")
+        np.savetxt(os.path.join(td, "y.txt"), y, fmt="%.10g")
+        sp = os.path.join(td, "run.R")
+        open(sp, "w").write(script)
+        r = subprocess.run([rscript, sp, os.path.join(td, "X.csv"), os.path.join(td, "y.txt"), td] + extra,
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr[-2000:])
+        out = {}
+        for f in os.listdir(td):
+            if f.endswith(".txt") and f != "y.txt":
+                out[f[:-4]] = open(os.path.join(td, f)).read().split("\n")
+        return out
+
+
+def fit_susie(X, y, task, seed, a):
+    out = run_r(R_SUSIE, X, y, [], a.rscript)
+    coef = np.array([float(v) for v in out["coef"] if v.strip()])
+    css = [[int(v) - 1 for v in line.split()] for line in out.get("cs", []) if line.strip()]
+    sol_sets = [set(c) for c in css]
+    counts = [len(css)]                                  # one solution: one feature per credible set
+    return dict(counts=counts, sets=sol_sets, union=set().union(*sol_sets) if sol_sets else set(),
+                max_coef=float(np.abs(coef).max()) if len(coef) else np.nan,
+                extra=dict(cs_sizes=";".join(str(len(c)) for c in css),
+                           n_alternatives=int(np.prod([len(c) for c in css])) if css else 0))
+
+
+def fit_sparsevb(X, y, task, seed, a):
+    out = run_r(R_SPARSEVB, X, y, ["logistic" if task == "classification" else "linear", str(seed)], a.rscript)
+    mu = np.array([float(v) for v in out["mu"] if v.strip()]); g = np.array([float(v) for v in out["gamma"] if v.strip()])
+    sel = set(np.flatnonzero(g > 0.5).tolist())
+    return dict(counts=[len(sel)], sets=[sel], union=sel,
+                max_coef=float(np.abs(mu[list(sel)]).max()) if sel else 0.0, extra={})
+
+
+def fit_amvi(X, y, task, seed, a):
+    if task != "regression":
+        raise SystemExit("amvi: regression only")
+    sys.path.insert(0, a.amvi_src)
+    from amvi import RegressionModel, Settings, fit
+    from amvi.initialization import strong_meanfield
+    sigma = 1.0 if a.amvi_sigma == "parity" else math.sqrt(1.0 / 5.0)
+    model = RegressionModel(X, y, sigma=sigma, tau=1.0, omega=D / X.shape[1])
+    _, base, _ = strong_meanfield(model, seed=seed)
+    res = fit(model, Settings(max_components=12, max_seconds=600.0), seed=seed + 1, baseline=base)
+    q = res["mixture"]
+    sets = [set(np.flatnonzero(q.a[k] >= 0.5).tolist()) for k in range(q.a.shape[0])]
+    return dict(counts=[len(s) for s in sets], sets=sets, union=set().union(*sets) if sets else set(),
+                max_coef=float(np.abs(q.a * q.mu).max()),
+                extra=dict(components=int(q.a.shape[0]), weights=";".join(f"{w:.4g}" for w in q.weights),
+                           amvi_sigma=a.amvi_sigma))
+
+
+def fit_l0(X, y, task, seed, a):
+    import torch
+    torch.set_num_threads(1)
+    Xt, yt = torch.tensor(X), torch.tensor(y, dtype=torch.float64)
+    n, p = X.shape
+    bh, gh, zh = 2.0 / 3.0, -0.1, 1.1
+    lam = math.log(p / D - 1.0)
+    sets, mx = [], 0.0
+    for k in range(K_L0):
+        torch.manual_seed(1000 * seed + k)
+        la = (0.01 * torch.randn(p, dtype=torch.float64)).requires_grad_(True)
+        w = (0.01 * torch.randn(p, dtype=torch.float64)).requires_grad_(True)
+        opt = torch.optim.Adam([la, w], lr=0.05)
+        for _ in range(3000):
+            u = torch.rand(p, dtype=torch.float64).clamp(1e-6, 1 - 1e-6)
+            s = torch.sigmoid((torch.log(u) - torch.log(1 - u) + la) / bh)
+            gate = (s * (zh - gh) + gh).clamp(0.0, 1.0)
+            eta = Xt @ (w * gate)
+            nll = (torch.nn.functional.binary_cross_entropy_with_logits(eta, yt, reduction="sum")
+                   if task == "classification" else 0.5 * ((yt - eta) ** 2).sum())
+            pen = lam * torch.sigmoid(la - bh * math.log(-gh / zh)).sum() + 0.5 * (w ** 2).sum()
+            opt.zero_grad(); (nll + pen).backward(); opt.step()
+        with torch.no_grad():
+            gd = (torch.sigmoid(la) * (zh - gh) + gh).clamp(0.0, 1.0)
+            sel = set(torch.nonzero(gd > 0).flatten().tolist())
+            sets.append(sel)
+            if sel:
+                mx = max(mx, float((w * gd).abs().max()))
+    return dict(counts=[len(s) for s in sets], sets=sets, union=set().union(*sets), max_coef=mx, extra={})
+
+
+FIT = dict(susie=fit_susie, sparsevb=fit_sparsevb, amvi=fit_amvi, l0=fit_l0)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--method", required=True, choices=list(FIT))
+    ap.add_argument("--dataset", required=True, choices=["diabetes", "preterm"])
+    ap.add_argument("--labels", required=True, choices=["real", "semi", "semireg"])
+    ap.add_argument("--seeds", type=int, nargs="+", required=True)
+    ap.add_argument("--amvi-sigma", dest="amvi_sigma", choices=["parity", "oracle"], default="parity")
+    ap.add_argument("--amvi-src", dest="amvi_src",
+                    default=os.path.expanduser("~/amvi_compare/adaptive-mixture-spike-slab/src"))
+    ap.add_argument("--rscript", default="Rscript")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    from d_select import real_data
+    from sklearn.preprocessing import StandardScaler
+    df, y_real, _ = real_data(a.dataset)
+    X = np.nan_to_num(StandardScaler().fit_transform(df.values.astype(float)))
+    n, p = X.shape
+    R = np.nan_to_num(np.corrcoef(X, rowvar=False))
+    task = "regression" if a.labels == "semireg" else "classification"
+    rows = []
+    for seed in a.seeds:
+        if a.labels == "semi":
+            y, eff, b = cp.semi_labels(X, a.dataset, seed)
+        elif a.labels == "semireg":
+            y, eff, b = cp.semi_reg_labels(X, a.dataset, seed)
+        else:
+            y, eff, b = y_real, np.array([], int), np.array([])
+        t0 = time.perf_counter()
+        r = FIT[a.method](X, y, task, seed, a)
+        secs = time.perf_counter() - t0
+        cnt = np.array(r["counts"])
+        hit = lambda S: int(sum(any(abs(R[e, j]) >= 0.9 for j in S) for e in eff)) if len(eff) else np.nan
+        prior = a.method + (f"_{a.amvi_sigma}" if a.method == "amvi" else "")
+        rows.append(dict(dataset=a.dataset, labels=a.labels, prior=prior, var_spike=np.nan, var_slab=np.nan,
+                         ssl_lam0=np.nan, ssl_lam1=np.nan, seed=seed, n=n, p=p,
+                         median_count=float(np.median(cnt)) if len(cnt) else 0.0,
+                         mean_count=float(cnt.mean()) if len(cnt) else 0.0,
+                         share2plus=float(np.mean(cnt >= 2)) if len(cnt) else 0.0,
+                         share3plus=float(np.mean(cnt >= 3)) if len(cnt) else 0.0, padding_share=0.0,
+                         top_abs_mu=r["max_coef"], max_abs_mu=r["max_coef"], union_direct=len(r["union"]),
+                         planted_found_union=hit(r["union"]),
+                         planted_found_median=float(np.median([hit(S) for S in r["sets"]])) if len(eff) and r["sets"] else np.nan,
+                         counts=";".join(map(str, cnt)), solutions="|".join(",".join(map(str, sorted(S))) for S in r["sets"]),
+                         planted=";".join(map(str, eff)), fit_seconds=secs, **r["extra"]))
+        print(f"  {a.method} {a.dataset} {a.labels} seed {seed}: counts {list(cnt)[:12]} union {len(r['union'])}"
+              + (f" planted found {rows[-1]['planted_found_union']}" if len(eff) else "") + f" ({secs:.0f}s)", flush=True)
+        pd.DataFrame(rows).to_csv(a.out, index=False)
+
+
+if __name__ == "__main__":
+    main()

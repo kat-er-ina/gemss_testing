@@ -129,7 +129,8 @@ def fit_arm(X, y, task, arm, D, seed, K, m, n_iter=None, spec=None):
     if getattr(spec, "latent_opts", None):                 # sec. 50.18: per-component latent noise (and width)
         o["latent"] = spec.latent_opts
     w = WeightFixGEMSSWrapper(task, est, n_components=K, sparsity=D, estimator_opts=o, exact_sss=exact,
-                              init_mu=getattr(spec, "init_mu", None), ssl_prior=getattr(spec, "ssl", None), **hp)
+                              init_mu=getattr(spec, "init_mu", None), ssl_prior=getattr(spec, "ssl", None),
+                              mom_prior=getattr(spec, "mom", None), **hp)
     LAST_WRAPPER = w
     t0 = time.perf_counter()
     sols = w.fit(X, y)

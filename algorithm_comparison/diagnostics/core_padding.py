@@ -223,6 +223,14 @@ def semi_labels(X, dataset, rep, S=5, signal_var=4.0):
     return y, eff, b
 
 
+def semi_reg_labels(X, dataset, rep, S=5, signal_var=4.0, noise_var=1.0):
+    """Sec. 50.53: Gaussian labels with the same S planted effects and coefficients as semi_labels (signal variance 4),
+    plus noise N(0, noise_var) (PVE 0.8) from default_rng((code, 50053, rep)); returned standardised (y / sd(y), centred)."""
+    _, eff, b = semi_labels(X, dataset, rep, S, signal_var)
+    y = X[:, eff] @ b + np.random.default_rng((XCODE[dataset], 50053, rep)).normal(0.0, np.sqrt(noise_var), X.shape[0])
+    return (y - y.mean()) / y.std(), eff, b
+
+
 def count_mode(a):
     import d_select as ds
     from d_select import real_data
@@ -230,7 +238,7 @@ def count_mode(a):
     df, y_real, _ = real_data(a.dataset)
     X = np.nan_to_num(StandardScaler().fit_transform(df.values.astype(float)))
     n, p = X.shape
-    R = np.nan_to_num(np.corrcoef(X, rowvar=False)) if a.labels == "semi" else None
+    R = np.nan_to_num(np.corrcoef(X, rowvar=False)) if a.labels in ("semi", "semireg") else None
     spec = argparse.Namespace(prior=a.prior, var_spike=a.var_spike, var_slab=a.var_slab, t_df=3.0, t_scale=1.0,
                               t_eb="none", supports_coeff=a.supports_coeff)
     slab = a.var_slab or SLAB
@@ -239,29 +247,50 @@ def count_mode(a):
         from src.wrappers.ssl_prior import SSLPrior
         spec.prior, spec.ssl = "ss", dict(lam0=a.ssl_lam0, lam1=a.ssl_lam1, eps_rel=a.ssl_eps_rel)
         thr = SSLPrior(p, a.ssl_lam0, a.ssl_lam1, D / p, a.ssl_eps_rel).crossover()
+    if a.prior == "mom":                                # sec. 50.53: built as 'ss', then replaced by the MOM prior
+        from src.wrappers.nonlocal_prior import MOMSpikeSlabPrior
+        spec.prior, spec.mom = "ss", dict(s=a.var_spike, tau=a.mom_tau)
+        thr = MOMSpikeSlabPrior(p, a.var_spike, a.mom_tau, D / p).crossover()
+    task = "regression" if a.labels == "semireg" else "classification"
+    if a.prior == "adopted":                            # sec. 50.53: the adopted regression default (learned shared
+        if task != "regression":                        # ratio, sigma = sd(y) = 1 on the standardised y; sec. 50.29)
+            raise SystemExit("--prior adopted: regression (--labels semireg) only")
+        spec.prior = "mc"
+        spec.latent_opts = dict(width="ratio", noise="fixed", shared=True)
     rows, mus = [], {}
     for seed in a.seeds:
         if a.labels == "semi":
             y, eff, b = semi_labels(X, a.dataset, seed)
+        elif a.labels == "semireg":
+            y, eff, b = semi_reg_labels(X, a.dataset, seed)
         else:
             y, eff, b = y_real, np.array([], int), np.array([])
-        raw, _, elbo, secs = ds.fit_arm(X, y, "classification", "F3J", D, seed, K, M, a.n_iter, spec)
+        spec.init_mu = (np.random.default_rng((seed, 50053)).normal(0.0, a.init_sd, (K, p)) if a.init_sd else None)
+        raw, _, elbo, secs = ds.fit_arm(X, y, task, "F3J", D, seed, K, M, a.n_iter, spec)
         w = ds.LAST_WRAPPER
         mu = np.asarray(w.mu_, float); al = np.asarray(w.alpha_, float); al = al / al.sum()
         mus[f"seed{seed}"] = mu
-        cnt = (np.abs(mu) >= thr).sum(1)
+        if a.prior == "adopted":                        # per-component learned spike s.d. (slab 32 sigma, sigma = 1)
+            thr_k = np.array([crossover(sk, SLAB) for sk in w.latent_["spike"]])
+            thr = float(np.median(thr_k))
+            cnt = (np.abs(mu) >= thr_k[:, None]).sum(1)
+        else:
+            thr_k = np.full(mu.shape[0], thr)
+            cnt = (np.abs(mu) >= thr).sum(1)
         found = []
-        for k in range(mu.shape[0]):
-            out_k = np.flatnonzero(np.abs(mu[k]) >= thr)
+        outs = [np.flatnonzero(np.abs(mu[k]) >= thr_k[k]) for k in range(mu.shape[0])]
+        for out_k in outs:
             found.append(int(sum(any(abs(R[e, j]) >= 0.9 for j in out_k) for e in eff)) if len(eff) else 0)
-        found_union = int(sum(any(abs(R[e, j]) >= 0.9 for k in range(mu.shape[0])
-                                  for j in np.flatnonzero(np.abs(mu[k]) >= thr)) for e in eff)) if len(eff) else 0
+        found_union = int(sum(any(abs(R[e, j]) >= 0.9 for o in outs for j in o) for e in eff)) if len(eff) else 0
+        union_direct = len(set(int(j) for o in outs for j in o))
         pad = np.clip(D - cnt, 0, D) / D                  # sec. 50.47: share of the top-D list inside the spike
         rows.append(dict(dataset=a.dataset, labels=a.labels, prior=a.prior, var_spike=a.var_spike, crossover=thr,
                          supports=int(round(100 * (a.supports_coeff or 1.0))), var_slab=slab,
                          ssl_lam0=a.ssl_lam0 if a.prior == "ssl" else np.nan,
                          ssl_lam1=a.ssl_lam1 if a.prior == "ssl" else np.nan,
                          padding_share=float(np.median(pad)), max_abs_mu=float(np.abs(mu).max()),
+                         union_direct=union_direct, mom_tau=a.mom_tau if a.prior == "mom" else np.nan,
+                         init_sd=a.init_sd if a.init_sd else np.nan,
                          seed=seed, n=n, p=p, median_count=float(np.median(cnt)), mean_count=float(cnt.mean()),
                          wmean_count=float((al * cnt).sum()), share0=float(np.mean(cnt == 0)),
                          share1=float(np.mean(cnt == 1)), share2plus=float(np.mean(cnt >= 2)),
@@ -503,21 +532,101 @@ def sweep_analyze(a):
                           + f" ({r.found:.2f})" for _, r in plateau.iterrows()))
 
 
+def _method_label(r):
+    pr = r["prior"]
+    if pr == "ssl":
+        return f"SSL {r['ssl_lam0']:g}/{r['ssl_lam1']:g}"
+    if pr == "ss":
+        return f"ss {r['var_spike']:g}/slab {r['var_slab']:g}"
+    if pr == "mom":
+        return f"MOM tau {r['mom_tau']:g}" + (" small start" if not pd.isna(r.get("init_sd", np.nan)) else "")
+    if pr == "mc":
+        return f"shipped {r['var_spike']:g}"
+    if pr == "adopted":
+        return "adopted regression default"
+    return pr
+
+
+def shootout_analyze(a):
+    """Sec. 50.53 readings (fixed before the run; COMPARISON_PLAN sec. 50.53). Per task (classification: real + semi labels;
+    regression: semireg labels), per method:
+      eligible = R1 share of solutions with >= 2 selected >= 0.25, R2 median padding share <= 0.5, R3 median max|coef| <= 5
+                 (classification: on the real labels of both datasets; regression: on the semireg labels), and the
+                 semi-synthetic union <= 25 % of p on both datasets
+      frontier = eligible methods not dominated in (mean planted found up, mean union down; strictly better in one)
+      propagate = the frontier (an external reference on it propagates its family as a GEMSS implementation)"""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 30)
+    pats = ["CC_*_mc_0.03.csv", "CE_*_ss_0.03_slab1.csv", "CL_*_l0141.4_l11.csv", "CW_*_ssl_l0141.4_l12.csv", "SH_*.csv"]
+    parts = []
+    for pat in pats:
+        for f in glob.glob(os.path.join(a.dir, pat)):
+            if os.path.getsize(f) > 0:
+                x = pd.read_csv(f); x["_file"] = os.path.basename(f); parts.append(x)
+    d = pd.concat(parts, ignore_index=True)
+    for c in ("ssl_lam0", "ssl_lam1", "mom_tau", "init_sd", "var_slab", "union_direct", "padding_share", "max_abs_mu"):
+        if c not in d:
+            d[c] = np.nan
+    if "supports" in d:
+        d = d[d["supports"].fillna(100) == 100]
+    d["var_slab"] = d["var_slab"].fillna(SLAB)
+    miss = d.union_direct.isna()
+    if miss.any():
+        d.loc[miss, "union_direct"] = union_stats(d[miss], a.dir)
+    d["padding_share"] = d["padding_share"].fillna(
+        d["counts"].map(lambda c: float(np.median(np.clip(D - np.array(str(c).split(";"), int), 0, D) / D))))
+    d["max_coef"] = d["max_abs_mu"].fillna(d["top_abs_mu"])
+    d["method"] = d.apply(_method_label, axis=1)
+    d["task"] = np.where(d.labels == "semireg", "regression", "classification")
+    t = d.groupby(["task", "method", "dataset", "labels"]).agg(
+        fits=("seed", "size"), R1_share2=("share2plus", "mean"), count=("median_count", "median"),
+        R2_padding=("padding_share", "median"), R3_max=("max_coef", "median"), union=("union_direct", "mean"),
+        found=("planted_found_union", "mean"), p=("p", "first"), secs=("fit_seconds", "median")).reset_index()
+    t["chance"] = np.where(t.labels != "real", 5 * t.union / t.p, np.nan)
+    print(t.round(3).to_string(index=False))
+    res = []
+    for (task, m), g in t.groupby(["task", "method"]):
+        lab_q = "semireg" if task == "regression" else "real"
+        lab_s = "semireg" if task == "regression" else "semi"
+        q = g[g.labels == lab_q]; sm = g[g.labels == lab_s]
+        full = len(q) == 2 and len(sm) == 2
+        e = dict(task=task, method=m, complete=full,
+                 R1=full and bool((q.R1_share2 >= 0.25).all()), R2=full and bool((q.R2_padding <= 0.5).all()),
+                 R3=full and bool((q.R3_max <= 5).all()), sparse=full and bool((sm.union <= 0.25 * sm.p).all()),
+                 found=sm.found.mean() if full else np.nan, union=sm.union.mean() if full else np.nan)
+        e["eligible"] = e["R1"] and e["R2"] and e["R3"] and e["sparse"]
+        res.append(e)
+    r = pd.DataFrame(res)
+    r["frontier"] = False
+    for task, g in r[r.eligible].groupby("task"):
+        for i, x in g.iterrows():
+            dom = ((g.found >= x.found) & (g.union <= x.union) & ((g.found > x.found) | (g.union < x.union))).any()
+            r.loc[i, "frontier"] = not dom
+    print(r.round(2).sort_values(["task", "eligible", "found"], ascending=[True, False, False]).to_string(index=False))
+    for task, g in r.groupby("task"):
+        fr = g[g.frontier].sort_values("union")
+        print(f"\n  -> {task}: propagate " + ("; ".join(f"{x.method} (planted {x.found:.2f}, union {x.union:.1f})"
+                                                       for _, x in fr.iterrows()) or "nothing eligible"))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze",
-                                     "ssl-analyze", "sweep-analyze"])
+                                     "ssl-analyze", "sweep-analyze", "shootout-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
     ap.add_argument("--out")
     ap.add_argument("--dir")
-    ap.add_argument("--prior", choices=["mc", "exact", "ss", "ssl"], default="mc", help="sec. 50.43; ssl: sec. 50.48")
+    ap.add_argument("--prior", choices=["mc", "exact", "ss", "ssl", "mom", "adopted"], default="mc",
+                    help="sec. 50.43; ssl: sec. 50.48; mom, adopted (regression default): sec. 50.53")
+    ap.add_argument("--mom-tau", dest="mom_tau", type=float, default=1.0, help="sec. 50.53: MOM slab scale")
+    ap.add_argument("--init-sd", dest="init_sd", type=float, default=None,
+                    help="sec. 50.53: start the component means at N(0, init_sd^2) instead of GEMSS's N(0, 1)")
     ap.add_argument("--ssl-lam0", dest="ssl_lam0", type=float, default=47.1, help="sec. 50.48: SSL spike rate")
     ap.add_argument("--ssl-lam1", dest="ssl_lam1", type=float, default=1.0, help="sec. 50.48: SSL slab rate")
     ap.add_argument("--ssl-eps-rel", dest="ssl_eps_rel", type=float, default=1.0, help="sec. 50.48: smoothing x 1/lam0 (1.0: 0.1 froze the 1/L steps, see the plan)")
     ap.add_argument("--var-spike", dest="var_spike", type=float, default=0.03, help="sec. 50.43")
-    ap.add_argument("--labels", choices=["real", "semi"], default="real", help="sec. 50.43")
+    ap.add_argument("--labels", choices=["real", "semi", "semireg"], default="real", help="sec. 50.43; semireg: 50.53")
     ap.add_argument("--supports-coeff", dest="supports_coeff", type=float, default=None,
                     help="sec. 50.45: sss estimator with 100 x coeff random supports (gemss sample_more_priors_coeff)")
     ap.add_argument("--n-iter", dest="n_iter", type=int, default=None, help="override 6000 (timing only)")
@@ -525,7 +634,7 @@ def main():
     a = ap.parse_args()
     {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
      "supports-analyze": supports_analyze, "slab-analyze": slab_analyze, "ssl-analyze": ssl_analyze,
-     "sweep-analyze": sweep_analyze}[a.mode](a)
+     "sweep-analyze": sweep_analyze, "shootout-analyze": shootout_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":
