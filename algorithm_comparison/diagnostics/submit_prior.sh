@@ -70,7 +70,10 @@
 #       core_padding.py count, prior {mc, exact, ss} x spike {0.01, 0.03, 0.1} x {diabetes, preterm} x labels
 #       {real (torch seeds 1-5), semi (5 planted effects, replicates 1-10)}; results ~/amvi_compare/results/core_count/
 #       (36 jobs)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC   (submits only). Results: ~/amvi_compare/results/prior/
+#   CS  sec. 50.45 does the one-coefficient cap come from the estimator's 100 random supports? (user 2026-12-06: "run the
+#       test"): shipped prior, spike 0.03, 1 000 and 10 000 supports (sample_more_priors_coeff 10 / 100), the CC data
+#       (diabetes, preterm; real seeds 1-5, semi replicates 1-10); the 100-support partners are CC_*_mc_0.03 (8 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -410,6 +413,17 @@ CC)
     t=CC_${ds}_semi_${pr}_$sp
     sub $t $tl "$HDR; $CP --dataset $ds --prior $pr --var-spike $sp --labels semi --seeds $(seq -s ' ' 1 10) --out $RC/$t.csv"
   done; done; done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC"; exit 1 ;;
+CS)
+  [ -d $BASE/gemss/data/preprocessed_datasets ] || { echo "missing $BASE/gemss (git clone the gemss repo there)"; exit 1; }
+  RC=$BASE/results/core_count; mkdir -p $RC
+  CP="../.venv/bin/python diagnostics/core_padding.py count --prior mc --var-spike 0.03"
+  for ds in diabetes preterm; do for c in 10 100; do
+    tl=4:00:00; [ $c = 100 ] && tl=10:00:00            # 10 000 supports: ~4 min per fit locally
+    t=CS_${ds}_real_sup$((100 * c))
+    sub $t $tl "$HDR; $CP --dataset $ds --labels real --supports-coeff $c --seeds 1 2 3 4 5 --out $RC/$t.csv"
+    t=CS_${ds}_semi_sup$((100 * c))
+    sub $t $tl "$HDR; $CP --dataset $ds --labels semi --supports-coeff $c --seeds $(seq -s ' ' 1 10) --out $RC/$t.csv"
+  done; done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

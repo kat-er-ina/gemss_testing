@@ -94,6 +94,8 @@ def prior_hp(spec, D, p):
         hp["var_slab"] = spec.var_slab
     if getattr(spec, "var_spike", None) is not None:
         hp["var_spike"] = spec.var_spike
+    if getattr(spec, "supports_coeff", None):           # sec. 50.45: sss estimator with 100 x coeff random supports
+        hp["sample_more_priors_coeff"] = spec.supports_coeff
     if pr == "ss":
         hp.update(prior="ss", weight_slab=D / p, weight_spike=1 - D / p)
     elif pr == "student":

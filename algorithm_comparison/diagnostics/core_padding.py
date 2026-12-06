@@ -231,7 +231,8 @@ def count_mode(a):
     X = np.nan_to_num(StandardScaler().fit_transform(df.values.astype(float)))
     n, p = X.shape
     R = np.nan_to_num(np.corrcoef(X, rowvar=False)) if a.labels == "semi" else None
-    spec = argparse.Namespace(prior=a.prior, var_spike=a.var_spike, var_slab=None, t_df=3.0, t_scale=1.0, t_eb="none")
+    spec = argparse.Namespace(prior=a.prior, var_spike=a.var_spike, var_slab=None, t_df=3.0, t_scale=1.0, t_eb="none",
+                              supports_coeff=a.supports_coeff)
     thr = crossover(a.var_spike)
     rows, mus = [], {}
     for seed in a.seeds:
@@ -239,7 +240,7 @@ def count_mode(a):
             y, eff, b = semi_labels(X, a.dataset, seed)
         else:
             y, eff, b = y_real, np.array([], int), np.array([])
-        raw, _, elbo, secs = ds.fit_arm(X, y, "classification", "F3J", D, seed, K, M, None, spec)
+        raw, _, elbo, secs = ds.fit_arm(X, y, "classification", "F3J", D, seed, K, M, a.n_iter, spec)
         w = ds.LAST_WRAPPER
         mu = np.asarray(w.mu_, float); al = np.asarray(w.alpha_, float); al = al / al.sum()
         mus[f"seed{seed}"] = mu
@@ -251,6 +252,7 @@ def count_mode(a):
         found_union = int(sum(any(abs(R[e, j]) >= 0.9 for k in range(mu.shape[0])
                                   for j in np.flatnonzero(np.abs(mu[k]) >= thr)) for e in eff)) if len(eff) else 0
         rows.append(dict(dataset=a.dataset, labels=a.labels, prior=a.prior, var_spike=a.var_spike, crossover=thr,
+                         supports=int(round(100 * (a.supports_coeff or 1.0))),
                          seed=seed, n=n, p=p, median_count=float(np.median(cnt)), mean_count=float(cnt.mean()),
                          wmean_count=float((al * cnt).sum()), share0=float(np.mean(cnt == 0)),
                          share1=float(np.mean(cnt == 1)), share2plus=float(np.mean(cnt >= 2)),
@@ -303,9 +305,42 @@ def count_analyze(a):
               + ("  -> none: the logistic likelihood itself" if not (prior or ridge or info) else ""))
 
 
+def supports_analyze(a):
+    """Sec. 50.45 readings (fixed before the run; COMPARISON_PLAN sec. 50.45). Shipped prior, spike 0.03; supports 100
+    (CC_*_mc_0.03) vs 1 000 vs 10 000 (CS_*). Statistic: share of components with >= 2 coefficients outside the spike,
+    pooled over the cell's fits.
+      CONFIRMED      share >= 0.25 at 10 000 supports on diabetes, real AND semi labels (pair coverage 19), and the share
+                     rises with the supports (100 < 1 000 < 10 000) on both datasets (real and semi pooled)
+      NOT CONFIRMED  share <= 0.02 at 10 000 supports on both datasets (real and semi pooled)
+      otherwise      PARTIAL"""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 30)
+    fs = glob.glob(os.path.join(a.dir, "CC_*_mc_0.03.csv")) + glob.glob(os.path.join(a.dir, "CS_*.csv"))
+    d = pd.concat([pd.read_csv(f) for f in fs if os.path.getsize(f) > 0], ignore_index=True)
+    if "supports" not in d:
+        d["supports"] = 100
+    d["supports"] = d["supports"].fillna(100).astype(int)
+    tab = d.groupby(["dataset", "labels", "supports"]).agg(
+        fits=("seed", "size"), count=("median_count", "median"), mean_count=("mean_count", "mean"),
+        share2plus=("share2plus", "mean"), share3plus=("share3plus", "mean"), max_count=("max_count", "max"),
+        found_union=("planted_found_union", "mean"), top_mu=("top_abs_mu", "median"),
+        secs=("fit_seconds", "median")).reset_index()
+    print(tab.round(3).to_string(index=False))
+    sh = {(r.dataset, r.labels, r.supports): r.share2plus for _, r in tab.iterrows()}
+    pooled = d.groupby(["dataset", "supports"]).share2plus.mean()
+    conf_a = all(sh.get(("diabetes", lab, 10000), 0) >= 0.25 for lab in ("real", "semi"))
+    mono = all(pooled.get((ds_, 100), np.nan) < pooled.get((ds_, 1000), np.nan) < pooled.get((ds_, 10000), np.nan)
+               for ds_ in ("diabetes", "preterm"))
+    notc = all(pooled.get((ds_, 10000), 1) <= 0.02 for ds_ in ("diabetes", "preterm"))
+    print("\n  pooled share with >= 2 by supports: " + "; ".join(
+        f"{ds_} " + " / ".join(f"{pooled.get((ds_, s_), np.nan):.3f}" for s_ in (100, 1000, 10000))
+        for ds_ in ("diabetes", "preterm")))
+    print(f"  -> {'CONFIRMED' if (conf_a and mono) else ('NOT CONFIRMED' if notc else 'PARTIAL')}"
+          f" (diabetes >= 0.25 at 10 000 on real and semi: {conf_a}; rises with supports on both: {mono})")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze"])
+    ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
@@ -314,8 +349,12 @@ def main():
     ap.add_argument("--prior", choices=["mc", "exact", "ss"], default="mc", help="sec. 50.43")
     ap.add_argument("--var-spike", dest="var_spike", type=float, default=0.03, help="sec. 50.43")
     ap.add_argument("--labels", choices=["real", "semi"], default="real", help="sec. 50.43")
+    ap.add_argument("--supports-coeff", dest="supports_coeff", type=float, default=None,
+                    help="sec. 50.45: sss estimator with 100 x coeff random supports (gemss sample_more_priors_coeff)")
+    ap.add_argument("--n-iter", dest="n_iter", type=int, default=None, help="override 6000 (timing only)")
     a = ap.parse_args()
-    {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze}[a.mode](a)
+    {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
+     "supports-analyze": supports_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":
