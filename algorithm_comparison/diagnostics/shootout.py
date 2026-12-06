@@ -6,7 +6,9 @@ Methods
             Solution = one feature per credible set (susie_get_cs, defaults): count = number of credible sets; union =
             all credible-set members (the candidate features of the alternatives); max |coef| = susie's coefficients.
   sparsevb  sparsevb::svb.fit (Ray, Szabo & Clara; CRAN, GPL-3), family logistic / linear, Laplace slab, defaults
-            (intercept FALSE, X standardised). One solution: features with inclusion probability gamma > 0.5.
+            (intercept FALSE, X standardised). One solution: features with inclusion probability gamma > 0.5. Linear:
+            the noise s.d. from svb.fit's own default estimator (selectiveInference::estimateSigma), computed on the
+            de-duplicated X because that estimator refuses duplicate columns.
   amvi      Li et al. (2026) adaptive mixture VI, their package run from its repository (no licence: run, never
             vendor), regression only, tau 1, omega D / p, sigma 1 ('parity': GEMSS's sigma = sd(y)) or the true noise
             s.d. sqrt(1/5) on the standardised y ('oracle'). Per component: features with inclusion probability >= 0.5.
@@ -40,7 +42,12 @@ writeLines(if (length(cs)) sapply(cs, function(v) paste(v, collapse = " ")) else
 R_SPARSEVB = r"""
 a <- commandArgs(TRUE); X <- as.matrix(read.csv(a[1], header = FALSE)); y <- scan(a[2], quiet = TRUE)
 suppressMessages(library(sparsevb)); set.seed(as.integer(a[5]))
-f <- svb.fit(X, y, family = a[4], slab = "laplace")
+if (a[4] == "linear") {   # svb.fit's default noise estimate (selectiveInference::estimateSigma) refuses duplicate
+  Xu <- X[, !duplicated(t(X)), drop = FALSE]   # columns (diabetes has 32): same estimator on the de-duplicated X
+  s <- selectiveInference::estimateSigma(Xu, y)$sigmahat
+  f <- svb.fit(X, y, family = a[4], slab = "laplace", noise_sd = s)
+  writeLines(format(s, digits = 10), file.path(a[3], "sigma.txt"))
+} else f <- svb.fit(X, y, family = a[4], slab = "laplace")
 writeLines(format(f$mu, digits = 10), file.path(a[3], "mu.txt"))
 writeLines(format(f$gamma, digits = 10), file.path(a[3], "gamma.txt"))
 """
@@ -79,8 +86,10 @@ def fit_sparsevb(X, y, task, seed, a):
     out = run_r(R_SPARSEVB, X, y, ["logistic" if task == "classification" else "linear", str(seed)], a.rscript)
     mu = np.array([float(v) for v in out["mu"] if v.strip()]); g = np.array([float(v) for v in out["gamma"] if v.strip()])
     sel = set(np.flatnonzero(g > 0.5).tolist())
+    sig = [float(v) for v in out.get("sigma", []) if v.strip()]
     return dict(counts=[len(sel)], sets=[sel], union=sel,
-                max_coef=float(np.abs(mu[list(sel)]).max()) if sel else 0.0, extra={})
+                max_coef=float(np.abs(mu[list(sel)]).max()) if sel else 0.0,
+                extra=dict(noise_sd=sig[0]) if sig else {})
 
 
 def fit_amvi(X, y, task, seed, a):
