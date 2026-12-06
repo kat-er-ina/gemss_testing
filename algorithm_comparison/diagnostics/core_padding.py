@@ -231,9 +231,10 @@ def count_mode(a):
     X = np.nan_to_num(StandardScaler().fit_transform(df.values.astype(float)))
     n, p = X.shape
     R = np.nan_to_num(np.corrcoef(X, rowvar=False)) if a.labels == "semi" else None
-    spec = argparse.Namespace(prior=a.prior, var_spike=a.var_spike, var_slab=None, t_df=3.0, t_scale=1.0, t_eb="none",
-                              supports_coeff=a.supports_coeff)
-    thr = crossover(a.var_spike)
+    spec = argparse.Namespace(prior=a.prior, var_spike=a.var_spike, var_slab=a.var_slab, t_df=3.0, t_scale=1.0,
+                              t_eb="none", supports_coeff=a.supports_coeff)
+    slab = a.var_slab or SLAB
+    thr = crossover(a.var_spike, slab)
     rows, mus = [], {}
     for seed in a.seeds:
         if a.labels == "semi":
@@ -251,8 +252,10 @@ def count_mode(a):
             found.append(int(sum(any(abs(R[e, j]) >= 0.9 for j in out_k) for e in eff)) if len(eff) else 0)
         found_union = int(sum(any(abs(R[e, j]) >= 0.9 for k in range(mu.shape[0])
                                   for j in np.flatnonzero(np.abs(mu[k]) >= thr)) for e in eff)) if len(eff) else 0
+        pad = np.clip(D - cnt, 0, D) / D                  # sec. 50.47: share of the top-D list inside the spike
         rows.append(dict(dataset=a.dataset, labels=a.labels, prior=a.prior, var_spike=a.var_spike, crossover=thr,
-                         supports=int(round(100 * (a.supports_coeff or 1.0))),
+                         supports=int(round(100 * (a.supports_coeff or 1.0))), var_slab=slab,
+                         padding_share=float(np.median(pad)), max_abs_mu=float(np.abs(mu).max()),
                          seed=seed, n=n, p=p, median_count=float(np.median(cnt)), mean_count=float(cnt.mean()),
                          wmean_count=float((al * cnt).sum()), share0=float(np.mean(cnt == 0)),
                          share1=float(np.mean(cnt == 1)), share2plus=float(np.mean(cnt >= 2)),
@@ -338,9 +341,59 @@ def supports_analyze(a):
           f" (diabetes >= 0.25 at 10 000 on real and semi: {conf_a}; rises with supports on both: {mono})")
 
 
+def battery(d):
+    """Sec. 50.47: the table's columns per cell (median over fits unless noted)."""
+    if "var_slab" not in d:
+        d["var_slab"] = SLAB
+    d["var_slab"] = d["var_slab"].fillna(SLAB)
+    if "padding_share" not in d:
+        d["padding_share"] = np.nan
+    d["padding_share"] = d["padding_share"].fillna(
+        d["counts"].map(lambda c: float(np.median(np.clip(D - np.array(str(c).split(";"), int), 0, D) / D))))
+    return d.groupby(["dataset", "labels", "prior", "var_spike", "var_slab"]).agg(
+        fits=("seed", "size"), R1_count=("median_count", "median"), R1_share2=("share2plus", "mean"),
+        R2_padding=("padding_share", "median"), R3_max_mu=("top_abs_mu", "median"),
+        found_union=("planted_found_union", "mean"), secs=("fit_seconds", "median")).reset_index()
+
+
+def slab_analyze(a):
+    """Sec. 50.47 readings (fixed before the run; COMPARISON_PLAN sec. 50.47). Per prior (exact, ss) and spike, against
+    slab 32 at the same spike (the sec. 50.43 CC runs):
+      PASSES  at slab 3 or 1: median max|mu| <= 5 on the real labels of both datasets, while the median count (R1) stays
+              >= min(count at slab 32, D) - 1 (capacity protected up to D, not beyond: a fall from a non-sparse count to
+              about D is not a loss) and the semi-synthetic planted union falls by at most 0.5 (each dataset)
+      FAILS   otherwise.  The shipped prior (mc) is descriptive (no runaway at slab 32)."""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 30)
+    fs = glob.glob(os.path.join(a.dir, "CC_*.csv")) + glob.glob(os.path.join(a.dir, "CE_*.csv"))
+    d = pd.concat([pd.read_csv(f) for f in fs if os.path.getsize(f) > 0], ignore_index=True)
+    if "supports" in d:
+        d = d[d["supports"].fillna(100) == 100]
+    t = battery(d)
+    keep = t[(t.var_spike.isin([0.01, 0.03]))]
+    print(keep.round(3).to_string(index=False))
+    for pr in ("exact", "ss"):
+        for sp in (0.03, 0.01):
+            if pr == "ss" and sp == 0.01:
+                continue
+            base = {(r.dataset, r.labels): r for _, r in t[(t.prior == pr) & (t.var_spike == sp) & (t.var_slab == SLAB)].iterrows()}
+            res = []
+            for sl in (3.0, 1.0):
+                c = {(r.dataset, r.labels): r for _, r in t[(t.prior == pr) & (t.var_spike == sp) & (t.var_slab == sl)].iterrows()}
+                if not c or not base:
+                    continue
+                ok = all(c[(ds_, "real")].R3_max_mu <= 5 for ds_ in ("diabetes", "preterm") if (ds_, "real") in c)
+                ok &= all(c[k].R1_count >= min(base[k].R1_count, D) - 1 for k in c if k in base)
+                ok &= all(c[(ds_, "semi")].found_union >= base[(ds_, "semi")].found_union - 0.5
+                          for ds_ in ("diabetes", "preterm") if (ds_, "semi") in c and (ds_, "semi") in base)
+                res.append((sl, ok))
+            if res:
+                print(f"  {pr} spike {sp}: " + ", ".join(f"slab {sl:g} {'passes' if ok else 'fails'}" for sl, ok in res)
+                      + f" -> {'PASSES' if any(ok for _, ok in res) else 'FAILS'}")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze"])
+    ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
@@ -352,9 +405,10 @@ def main():
     ap.add_argument("--supports-coeff", dest="supports_coeff", type=float, default=None,
                     help="sec. 50.45: sss estimator with 100 x coeff random supports (gemss sample_more_priors_coeff)")
     ap.add_argument("--n-iter", dest="n_iter", type=int, default=None, help="override 6000 (timing only)")
+    ap.add_argument("--var-slab", dest="var_slab", type=float, default=None, help="sec. 50.47: slab s.d. (default 32)")
     a = ap.parse_args()
     {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
-     "supports-analyze": supports_analyze}[a.mode](a)
+     "supports-analyze": supports_analyze, "slab-analyze": slab_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":
