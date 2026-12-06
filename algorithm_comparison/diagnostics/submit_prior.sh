@@ -78,7 +78,9 @@
 #       (32 jobs)
 #   CL  sec. 50.48 spike-and-slab LASSO prior (option D): lam0 {47.1, 141.4} (Laplace spike s.d. 0.03 / 0.01) x lam1 {1, 0.1}
 #       (slab s.d. 1.4 / 14), theta = D / p, kink smoothed at the spike scale (eps = 1 / lam0); the CC data (16 jobs)
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL   (submits only). Results: ~/amvi_compare/results/prior/
+#   CW  sec. 50.51 slab sweep for the per-coordinate priors (user 2026-12-06: "go"): ss at spike 0.03 x slab {0.5, 2} and at
+#       spike 0.01 x slab {0.5, 1, 2}; SSL lam0 {47.1, 141.4} x lam1 {0.5, 2}; the CC data (36 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -453,6 +455,22 @@ CL)
     t=CL_${ds}_semi_l0${l0}_l1${l1}
     sub $t 2:00:00 "$HDR; $CP --dataset $ds --ssl-lam0 $l0 --ssl-lam1 $l1 --labels semi --seeds $(seq -s ' ' 1 10) --out $RC/$t.csv"
   done; done; done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL"; exit 1 ;;
+CW)
+  [ -d $BASE/gemss/data/preprocessed_datasets ] || { echo "missing $BASE/gemss (git clone the gemss repo there)"; exit 1; }
+  RC=$BASE/results/core_count; mkdir -p $RC
+  CP="../.venv/bin/python diagnostics/core_padding.py count"
+  for ds in diabetes preterm; do for lab in real semi; do
+    [ $lab = real ] && SD="1 2 3 4 5" || SD="$(seq -s ' ' 1 10)"
+    for cfg in "0.03 0.5" "0.03 2" "0.01 0.5" "0.01 1" "0.01 2"; do
+      read sp sl <<< "$cfg"
+      t=CW_${ds}_${lab}_ss_sp${sp}_slab$sl
+      sub $t 2:00:00 "$HDR; $CP --dataset $ds --prior ss --var-spike $sp --var-slab $sl --labels $lab --seeds $SD --out $RC/$t.csv"
+    done
+    for l0 in 47.1 141.4; do for l1 in 0.5 2; do
+      t=CW_${ds}_${lab}_ssl_l0${l0}_l1$l1
+      sub $t 2:00:00 "$HDR; $CP --dataset $ds --prior ssl --ssl-eps-rel 1.0 --ssl-lam0 $l0 --ssl-lam1 $l1 --labels $lab --seeds $SD --out $RC/$t.csv"
+    done; done
+  done; done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

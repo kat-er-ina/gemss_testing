@@ -441,10 +441,72 @@ def ssl_analyze(a):
              if ssl.all_four.any() else ""))
 
 
+def union_stats(d, folder):
+    """Sec. 50.51: per fit, the number of features outside the spike in at least one component (from the saved means).
+    Returned as a Series aligned on d's index (not by position: the files are visited in sorted order)."""
+    out = pd.Series(np.nan, index=d.index)
+    for f, g in d.groupby("_file"):
+        z = np.load(os.path.join(folder, f.replace(".csv", ".npz")))
+        for i, r in g.iterrows():
+            mu = z[f"seed{int(r.seed)}"]
+            out[i] = len(np.flatnonzero((np.abs(mu) >= r.crossover).any(0)))
+    return out
+
+
+def sweep_analyze(a):
+    """Sec. 50.51 readings (fixed before the run; COMPARISON_PLAN sec. 50.51). Per-coordinate priors (ss, ssl): all settings
+    run so far (CE ss, CL, CW) through the battery and the sec. 50.48 scorecard (Q reference: shipped prior, spike 0.03).
+    Eligible = passes all four columns AND the semi-synthetic union of components covers <= 25 % of p on both datasets.
+    Chosen per family = the eligible setting with the highest mean planted found (semi, both datasets); within 0.2 of it,
+    the one with the smaller mean union (sparser). Plateau (descriptive): eligible settings within 0.3 of the chosen."""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 30)
+    fs = (glob.glob(os.path.join(a.dir, "CC_*_mc_0.03.csv")) + glob.glob(os.path.join(a.dir, "CE_*_ss_*.csv"))
+          + glob.glob(os.path.join(a.dir, "CL_*.csv")) + glob.glob(os.path.join(a.dir, "CW_*.csv")))
+    parts = []
+    for f in fs:
+        if os.path.getsize(f) > 0:
+            x = pd.read_csv(f); x["_file"] = os.path.basename(f); parts.append(x)
+    d = pd.concat(parts, ignore_index=True)
+    if "supports" in d:
+        d = d[d["supports"].fillna(100) == 100]
+    d["union"] = union_stats(d, a.dir)
+    t = battery(d)
+    u = d.assign(ssl_lam0=d.get("ssl_lam0", np.nan), ssl_lam1=d.get("ssl_lam1", np.nan))
+    for c in ("ssl_lam0", "ssl_lam1"):
+        u[c] = u[c].fillna(-1)
+    u["var_slab"] = u["var_slab"].fillna(SLAB)
+    keys = ["dataset", "labels", "prior", "var_spike", "var_slab", "ssl_lam0", "ssl_lam1"]
+    t = t.merge(u.groupby(keys).union.mean().reset_index(), on=keys)
+    t["chance"] = np.where(t.labels == "semi", 5 * t.union / np.where(t.dataset == "diabetes", 220, 487), np.nan)
+    print(t.round(3).to_string(index=False))
+    ref = {r.dataset: r.found_union for _, r in t[(t.prior == "mc") & (t.labels == "semi")].iterrows()}
+    sc = scorecard(t, ref)
+    semi = t[t.labels == "semi"].copy()
+    semi["p"] = np.where(semi.dataset == "diabetes", 220, 487)
+    sk = ["prior", "var_spike", "var_slab", "ssl_lam0", "ssl_lam1"]
+    agg = semi.groupby(sk).apply(lambda g: pd.Series(dict(found=g.found_union.mean(), union=g.union.mean(),
+                                                          is_sparse=bool((g.union <= 0.25 * g.p).all() and len(g) == 2)))).reset_index()
+    sc = sc.merge(agg, on=sk, how="left")
+    sc["eligible"] = sc["all_four"] & sc["is_sparse"].fillna(False).astype(bool)
+    print(sc.round(3).to_string(index=False))
+    for fam in ("ss", "ssl"):
+        e = sc[(sc.prior == fam) & sc.eligible]
+        if e.empty:
+            print(f"  -> {fam}: no eligible setting"); continue
+        best = e.found.max()
+        cand = e[e.found >= best - 0.2].sort_values("union").iloc[0]
+        plateau = e[e.found >= cand.found - 0.3]
+        lab = (f"lam0 {cand.ssl_lam0:g}, lam1 {cand.ssl_lam1:g}" if fam == "ssl" else
+               f"spike {cand.var_spike:g}, slab {cand.var_slab:g}")
+        print(f"  -> {fam}: chosen {lab} (planted {cand.found:.2f}, union {cand.union:.1f}); plateau: "
+              + "; ".join((f"{r.ssl_lam0:g}/{r.ssl_lam1:g}" if fam == "ssl" else f"{r.var_spike:g}/{r.var_slab:g}")
+                          + f" ({r.found:.2f})" for _, r in plateau.iterrows()))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze",
-                                     "ssl-analyze"])
+                                     "ssl-analyze", "sweep-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
@@ -462,7 +524,8 @@ def main():
     ap.add_argument("--var-slab", dest="var_slab", type=float, default=None, help="sec. 50.47: slab s.d. (default 32)")
     a = ap.parse_args()
     {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
-     "supports-analyze": supports_analyze, "slab-analyze": slab_analyze, "ssl-analyze": ssl_analyze}[a.mode](a)
+     "supports-analyze": supports_analyze, "slab-analyze": slab_analyze, "ssl-analyze": ssl_analyze,
+     "sweep-analyze": sweep_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":
