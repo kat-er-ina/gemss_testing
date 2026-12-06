@@ -37,4 +37,15 @@ Run only as "with our change", reported beside the as-published run:
 
 ## Changes after the first run
 
-None yet.
+- **2026-12-06, before any replication run (only a local smoke test from a zero start, without the R start, had been
+  seen: fits stopped after about 10 iterations, FDR about 0.7 from that start).**
+  - Alternative reading added for A2: **entropy-only stopping** (arm `ours_jac_ent`), without the package's "bound rose
+    after 5 iterations" test.
+  - Reason: the package's bound expression looks ELBO-like except that its likelihood term has the sign of
+    log(1 + e^{−η}) flipped (the Jaakkola–Jordan bound has −log(1 + e^{−η}) − η/2). Whether "rises" means "improves"
+    is therefore unclear, and the test may stop fits early.
+  - The as-published arm keeps A2 as written. Which reading favours the method is decided by the runs, and both are
+    reported.
+- **2026-12-06, package detail (source reading, before any run).** `svb.fit` passes a user-supplied `update_order`
+  unchanged to C++, which indexes from 0, while its documentation says "a permutation of 1:ncol(X)". We pass the
+  0-based order, as its own default path does.
