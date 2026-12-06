@@ -84,7 +84,10 @@
 #       regression arm (semireg labels) on the CC X matrices; ours: MOM slab tau {0.5, 1} (small start), plus in regression
 #       the adopted default, ss 0.03/1, SSL 141.4/{1, 2}; references: susieR, sparsevb, amvi (regression, sigma parity /
 #       oracle), L0 gates (42 jobs). Needs sparsevb in ~/R/lib-4.2.1 and the amvi repository in ~/amvi_compare
-# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW|SH   (submits only). Results: ~/amvi_compare/results/prior/
+#   XC  sec. 50.55 full classification evaluation of the SSL candidates (user 2026-12-06: "C for sure, if you can use
+#       time while building, do it"): the 45 classification cells of W (P + Q), seeds 151-175; adopted default F3J
+#       (rerun with cores), SSL 141.4/1 F3J and F3Ens, SSL 141.4/2 F3J (180 jobs)
+# Usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW|SH|XC   (submits only). Results: ~/amvi_compare/results/prior/
 set -u
 BASE=$HOME/amvi_compare
 G=$BASE/gemss_testing/algorithm_comparison
@@ -507,6 +510,20 @@ command -v Rscript || exit 3; unset PYTHONPATH"
       sub SH_${ds}_semireg_amvi_$sg 4:00:00 "$HDR; $SO --method amvi --amvi-sigma $sg --dataset $ds --labels semireg --seeds $SD --out $RC/SH_${ds}_semireg_amvi_$sg.csv"
     done
   done ;;
-*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW|SH"; exit 1 ;;
+XC)
+  RC="../.venv/bin/python diagnostics/prior_rq1.py --binarize --seeds $(seq -s ' ' 151 175)"
+  for st in "lat|--generator latent" "equi|--generator equicorr" "dist|--generator distinct"; do
+    for cell in "100 200 2:00:00" "100 1000 6:00:00" "100 5000 16:00:00" "400 200 2:00:00" "1000 200 2:00:00"; do
+      read n p tl <<< "$cell"
+      for sn in 0 0.3 1; do
+        for cfg in "mc_J|--prior mc --var-spike 0.03 --arm F3J" "ssl1_J|--prior ssl --ssl-lam0 141.4 --ssl-lam1 1 --arm F3J" \
+                   "ssl1_E|--prior ssl --ssl-lam0 141.4 --ssl-lam1 1 --arm F3Ens" "ssl2_J|--prior ssl --ssl-lam0 141.4 --ssl-lam1 2 --arm F3J"; do
+          t=XC_cls_${st%%|*}_n${n}_p${p}_s${sn}_${cfg%%|*}
+          sub $t $tl "$HDR; $RC ${st#*|} --n $n --p $p --y-noise $sn ${cfg#*|} --out $R/$t.csv"
+        done
+      done
+    done
+  done ;;
+*) echo "usage: submit_prior.sh T|1|T1|B|E|C|D|F|G|GB|H|I|J|K|L|M|N|O|P|Q|S|V|W|WR|CC|CS|CE|CL|CW|SH|XC"; exit 1 ;;
 esac
 echo "submitted: $(grep -vc FAILED $IDS)  failed: $(grep -c FAILED $IDS)"

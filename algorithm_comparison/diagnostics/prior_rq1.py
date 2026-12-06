@@ -57,6 +57,15 @@ Sec. 50.26 (factorial; user 2026-12-01: "go for factorial design") adds
   --y-noise s              response noise N(0, (s * sd(clean y))^2) added to y before any scaling, drawn from
                            default_rng(10000 + seed) (the same draw as tuned_compare.py R8b); recorded as y_noise
 
+Sec. 50.55 (candidate priors in the full classification evaluation; user 2026-12-06: "C for sure, if you can use time
+while building, do it") adds
+  --prior ssl --ssl-lam0 l0 --ssl-lam1 l1   the spike-and-slab LASSO prior (sec. 50.48; kink smoothed at 1 / lam0)
+  and, for every run, the cores: per component the coefficients outside the spike (|mu| >= the prior's equal-weight
+  spike-slab crossover; for --latent ratio, each component's learned spike), and the core metrics: core_union_f1 /
+  core_precision / core_recall (union of all components' cores vs the union of the planted features), core_union_size,
+  core_count_median, core_planted_recovery (mean over planted solutions of the best Jaccard among component cores).
+  Top-D metrics are unchanged (sec. 50.41: they reward padding; secondary from sec. 50.55 on).
+
 Sec. 50.38 (joint vs independent fits under the adopted defaults; user 2026-12-05: "go") adds
   --arm F3J|F3Ens          the joint fit (default) or K independent fits of the same model (d_select.fit_arm, ARMS of
                            realdata_pairs.py: ngvi_dec, 16 draws per component); with --latent each independent fit
@@ -134,6 +143,36 @@ def info_cols(a, W, X):
     return dict(lat_wbar=f"{wbar:.6g}", lat_info=f"{info:.6g}")
 
 
+def cores_cols(a, W, truth, pl, P):
+    """Sec. 50.55: per-component cores (coefficients outside the spike) and the core metrics."""
+    import math
+    from core_padding import crossover
+    mu = np.abs(np.asarray(W.mu_, float))
+    L = getattr(W, "latent_", None) if a.latent != "none" else None
+    if getattr(a, "ssl", None):
+        l0, l1 = a.ssl["lam0"], a.ssl["lam1"]
+        thr = np.full(mu.shape[0], math.log(l0 / l1) / (l0 - l1))
+    elif L:
+        sig = np.sqrt(np.asarray(L["sigma2"], float))
+        thr = np.array([crossover(sk, 32.0 * sg if a.latent in ("prop", "ratio") else 32.0)
+                        for sk, sg in zip(L["spike"], sig)])
+    else:
+        thr = np.full(mu.shape[0], crossover(a.var_spike or 0.1, a.var_slab or 32.0))
+    cores = [set(np.flatnonzero(mu[k] >= thr[k]).tolist()) for k in range(mu.shape[0])]
+    U = set().union(*cores)
+    tp = len(U & truth)
+    prec = tp / len(U) if U else 0.0
+    rec = tp / len(truth) if truth else 0.0
+    f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
+    rcv = [max((jac(s, c) for c in cores if c), default=0.0) for s in pl]
+    return dict(core_union_f1=f1, core_precision=prec, core_recall=rec, core_union_size=len(U),
+                core_count_median=float(np.median([len(c) for c in cores])), core_planted_recovery=float(np.mean(rcv)),
+                core_threshold=float(np.median(thr)), prior_name=a.prior_name,
+                ssl_lam0=a.ssl["lam0"] if getattr(a, "ssl", None) else np.nan,
+                ssl_lam1=a.ssl["lam1"] if getattr(a, "ssl", None) else np.nan,
+                cores=";".join(",".join(map(str, sorted(c))) for c in cores))
+
+
 def lat_cols(a, W, raw, oracle_each, pl):
     """Sec. 50.18 columns (empty strings when --latent none, so all CSVs share the header)."""
     L = getattr(W, "latent_", None) if a.latent != "none" else None
@@ -149,7 +188,9 @@ def lat_cols(a, W, raw, oracle_each, pl):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--prior", choices=["mc", "exact", "ss", "student"], default="mc")
+    ap.add_argument("--prior", choices=["mc", "exact", "ss", "student", "ssl"], default="mc")
+    ap.add_argument("--ssl-lam0", dest="ssl_lam0", type=float, default=141.4, help="sec. 50.55")
+    ap.add_argument("--ssl-lam1", dest="ssl_lam1", type=float, default=1.0, help="sec. 50.55")
     ap.add_argument("--var-spike", dest="var_spike", type=float, default=None)
     ap.add_argument("--t-df", dest="t_df", type=float, default=3.0)
     ap.add_argument("--t-scale", dest="t_scale", type=float, default=1.0)
@@ -181,6 +222,9 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     a.var_slab = None
+    a.prior_name = a.prior
+    if a.prior == "ssl":                                # sec. 50.55: built as 'ss', then replaced by the SSL prior
+        a.prior, a.ssl = "ss", dict(lam0=a.ssl_lam0, lam1=a.ssl_lam1, eps_rel=1.0)
     torch.set_num_threads(1)
     rows = []
     for seed in a.seeds:
@@ -224,6 +268,7 @@ def main():
         best = [max((jac(s, r) for r in ret), default=0.0) for s in pl]
         best_raw = [max((jac(s, r) for r in raw), default=0.0) for s in pl]
         W = ds.LAST_WRAPPER
+        core_cols = cores_cols(a, W, set(truth), pl, P)
         nh = getattr(W, "noise_hist_", [])
         rows.append(dict(prior=a.prior, var_spike=a.var_spike or 0.1,
                          t_df=a.t_df if a.prior == "student" else None,
@@ -241,7 +286,7 @@ def main():
                          n_planted_found_raw=int(sum(b >= 0.8 for b in best_raw)),
                          share_signal=float(np.mean([len(set(r) & set(truth)) / len(r) for r in ret])) if ret else np.nan,
                          n_distinct_raw=len(set(raw)), elbo=elbo, fit_seconds=secs, **lat_cols(a, W, raw, oracle_each, pl), **info_cols(a, W, X),
-                         solutions=";".join(",".join(map(str, sorted(s))) for s in ret), arm=a.arm))
+                         solutions=";".join(",".join(map(str, sorted(s))) for s in ret), arm=a.arm, **core_cols))
         print(f"  {a.prior} spike {a.var_spike} t({a.t_df},{a.t_scale}) seed {seed}: union-F1 {uf:.3f} "
               f"planted {np.mean(best):.2f} found {rows[-1]['n_planted_found']} ({secs:.0f}s)", flush=True)
         save_rows(rows, a.out)

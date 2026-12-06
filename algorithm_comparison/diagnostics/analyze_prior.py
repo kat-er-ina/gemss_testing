@@ -1198,6 +1198,72 @@ def djointens(pdir, *_):
                   f"worst {short((v['f1_min']['F3J'] - v['f1_min']['F3Ens']).dropna())} -> {'HOLDS' if ok else 'does not hold'}")
 
 
+def _paired_cells(d, a_tag, b_tag, metric):
+    """Per cell: paired (seed) difference a - b of metric; returns rows with mean, CI and the edge / loss tags."""
+    out = []
+    for cell, g in sorted(d.groupby("cell"), key=lambda kv: kv[0]):
+        v = g.pivot_table(index="seed", columns="tag", values=metric)
+        if not {a_tag, b_tag} <= set(v.columns):
+            continue
+        x = (v[a_tag] - v[b_tag]).dropna()
+        if len(x) < 2:
+            continue
+        m, lo, hi = _ci(x)
+        tag = ("EDGE" if (m >= 0.02 and lo > 0) else
+               "FAIL" if (m <= -0.05 and hi < 0) else "FLAG" if (m <= -0.02 and hi < 0) else "")
+        out.append(dict(cell=cell, seeds=len(x), a=v[a_tag].mean(), b=v[b_tag].mean(),
+                        diff=f"{m:+.3f} [{lo:+.3f}, {hi:+.3f}]", reading=tag))
+    return pd.DataFrame(out)
+
+
+def dcandidates(pdir, *_):
+    """Sec. 50.55 readings (fixed before the run; COMPARISON_PLAN sec. 50.55). Classification cells of sec. 50.38 (P + Q),
+    seeds 151-175, files XC_*.csv; tags mc_J (adopted default, joint), ssl1_J / ssl1_E (SSL 141.4 / 1, joint /
+    independent), ssl2_J (SSL 141.4 / 2, joint). Primary metric core_union_f1.
+      candidate vs default (ssl*_J - mc_J), per cell: EDGE >= +0.02, FLAG <= -0.02, FAIL <= -0.05 (each with the CI
+      excluding 0). A candidate REPLACES the default if it has no FAIL cell and more EDGE than FLAG + FAIL cells; if both
+      do, the one with more EDGE cells (then the smaller mean core union) is chosen.
+      joint vs independent under SSL 141.4 / 1 (ssl1_J - ssl1_E): the sec. 50.38 rule (HOLDS / RESTRICTED / DROPPED).
+    Secondary: the same comparisons on top-D union_f1 and on core_planted_recovery; core union sizes."""
+    d = load(pdir, "XC_*.csv")
+    if d.empty:
+        print("no XC files"); return
+    d["cell"] = (d.generator.map(JE_STRUCT) + " n" + d.n.astype(str) + " p" + d.p.astype(str)
+                 + " s" + d.y_noise.map(lambda v: f"{v:g}"))
+    pn = d.prior_name.fillna(d.prior)
+    d["tag"] = np.where(pn == "ssl", "ssl" + d.ssl_lam1.map(lambda v: f"{v:g}"), pn) + "_" + d.arm.map({"F3J": "J", "F3Ens": "E"})
+    print("runs per tag:", d.groupby("tag").size().to_dict())
+    print(d.groupby("tag")[["core_union_f1", "core_precision", "core_recall", "core_union_size", "core_count_median",
+                            "core_planted_recovery", "union_f1"]].mean().round(3).to_string())
+    verdicts = {}
+    for cand in ("ssl1_J", "ssl2_J"):
+        t = _paired_cells(d, cand, "mc_J", "core_union_f1")
+        if t.empty:
+            continue
+        e, fl, fa = (t.reading == "EDGE").sum(), (t.reading == "FLAG").sum(), (t.reading == "FAIL").sum()
+        rep = fa == 0 and e > fl + fa
+        verdicts[cand] = (rep, e, d[d.tag == cand].core_union_size.mean())
+        print(f"\n== {cand} - mc_J, core union-F1 ({len(t)} cells): EDGE {e}, FLAG {fl}, FAIL {fa} -> "
+              f"{'REPLACES' if rep else 'does not replace'} the default")
+        print(t.round(3).to_string(index=False))
+        for sec in ("union_f1", "core_planted_recovery"):
+            t2 = _paired_cells(d, cand, "mc_J", sec)
+            print(f"   secondary {sec}: EDGE {(t2.reading == 'EDGE').sum()}, FLAG {(t2.reading == 'FLAG').sum()}, "
+                  f"FAIL {(t2.reading == 'FAIL').sum()} of {len(t2)}")
+    ok = {k: v for k, v in verdicts.items() if v[0]}
+    if ok:
+        best = sorted(ok.items(), key=lambda kv: (-kv[1][1], kv[1][2]))[0][0]
+        print(f"\n  -> chosen candidate: {best}")
+    else:
+        print("\n  -> no candidate replaces the default")
+    t = _paired_cells(d, "ssl1_J", "ssl1_E", "core_union_f1")
+    if not t.empty:
+        n = len(t); e = (t.reading == "EDGE").sum(); lo = ((t.reading == "FLAG") | (t.reading == "FAIL")).sum()
+        verdict = ("HOLDS" if (e >= n / 2 and lo <= 1) else "DROPPED (stated boundary)" if e < n / 4 else "RESTRICTED")
+        print(f"\n== joint vs independent under SSL 141.4 / 1, core union-F1 ({n} cells): edges {e}, losses {lo} -> {verdict}")
+        print(t.round(3).to_string(index=False))
+
+
 if __name__ == "__main__":
     mode = sys.argv[4] if len(sys.argv) > 4 else "pilot"
-    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn, "info": dinfo, "oracle": doracle, "jointens": djointens}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
+    {"pilot": pilot, "stage1": stage1, "rq1": rq1, "bench": bench, "diag": diag, "temper": temper, "baselines": baselines, "map": dmap, "confirm": dconfirm, "latent": dlatent, "decide": ddecide, "units": dunits, "ratio": dratio, "factorial": dfactorial, "nsweep": dnsweep, "cls": dcls, "clsn": dclsn, "info": dinfo, "oracle": doracle, "jointens": djointens, "candidates": dcandidates}[mode](sys.argv[1], sys.argv[2], sys.argv[3])
