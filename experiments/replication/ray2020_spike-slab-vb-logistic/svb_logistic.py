@@ -41,16 +41,24 @@ def sigmoid(x):
 
 def lap_obj(x, c_sq, c_lin, lam):
     mu, s = x
+    if abs(s) < 1e-300:                                     # only reachable with sigma_free (the package's objective)
+        s = 1e-300
     e = lam * SQ2PI * math.exp(-0.5 * (mu / s) ** 2)
     ef = lam * math.erf(mu / (math.sqrt(2.0) * s))
-    f = (ef + c_lin) * mu + c_sq * (mu * mu + s * s) - math.log(s) + s * e
+    f = (ef + c_lin) * mu + c_sq * (mu * mu + s * s) - math.log(abs(s)) + s * e
     g = np.array([2 * c_sq * mu + ef + c_lin, 2 * c_sq * s + e - 1.0 / s])
     return f, g
 
 
-def lap_min(mu0, s0, c_sq, c_lin, lam):
-    r = minimize(lap_obj, np.array([mu0, max(s0, 1e-8)]), args=(c_sq, c_lin, lam), jac=True, method="L-BFGS-B",
-                 bounds=[(None, None), (1e-8, None)])
+def lap_min(mu0, s0, c_sq, c_lin, lam, sigma_free=False):
+    """sigma_free (diagnostic PREDICTION_sigma-sign): the package's objective with log|sigma| and no positivity bound,
+    started at the previous (mu, sigma), which may be negative."""
+    if sigma_free:
+        r = minimize(lap_obj, np.array([mu0, s0 if abs(s0) > 1e-12 else 1e-12]), args=(c_sq, c_lin, lam), jac=True,
+                     method="L-BFGS-B")
+    else:
+        r = minimize(lap_obj, np.array([mu0, max(s0, 1e-8)]), args=(c_sq, c_lin, lam), jac=True, method="L-BFGS-B",
+                     bounds=[(None, None), (1e-8, None)])
     return float(r.x[0]), float(r.x[1]), float(r.fun)
 
 
@@ -71,7 +79,7 @@ def bound(X, Y, mu, sigma, gamma, eta, a0, b0, lam, slab):
 
 
 def fit(X, Y, mu0, sigma0, gamma0, order, a0=1.0, b0=1.0, lam=1.0, slab="laplace", mode="jacobi", const="printed",
-        skip_first=False, max_iter=1000, tol=1e-5, stop="package"):
+        skip_first=False, max_iter=1000, tol=1e-5, stop="package", sigma_free=False):
     X = np.asarray(X, float); Y = np.asarray(Y, float)
     n, p = X.shape
     mu, sigma, gamma = np.array(mu0, float), np.array(sigma0, float), np.array(gamma0, float)
@@ -97,7 +105,7 @@ def fit(X, Y, mu0, sigma0, gamma0, order, a0=1.0, b0=1.0, lam=1.0, slab="laplace
                 Xm -= m[j] * X[:, j]
                 c_lin = 2 * (h * X[:, j]) @ Xm - yx[j]
                 if slab == "laplace":
-                    mu[j], sigma[j], fmin = lap_min(mu[j], sigma[j], c_sq[j], c_lin, lam)
+                    mu[j], sigma[j], fmin = lap_min(mu[j], sigma[j], c_sq[j], c_lin, lam, sigma_free)
                     if not (skip_first and j == 0):
                         gamma[j] = sigmoid(lodds - fmin)
                 else:
@@ -113,7 +121,7 @@ def fit(X, Y, mu0, sigma0, gamma0, order, a0=1.0, b0=1.0, lam=1.0, slab="laplace
             if slab == "laplace":
                 new_mu, new_s = mu.copy(), sigma.copy()
                 for j in range(p):
-                    new_mu[j], new_s[j], fmins[j] = lap_min(mu[j], sigma[j], c_sq[j], c_lin_all[j], lam)
+                    new_mu[j], new_s[j], fmins[j] = lap_min(mu[j], sigma[j], c_sq[j], c_lin_all[j], lam, sigma_free)
                 mu, sigma = new_mu, new_s
                 gnew = sigmoid(lodds - fmins)
             else:
@@ -125,6 +133,7 @@ def fit(X, Y, mu0, sigma0, gamma0, order, a0=1.0, b0=1.0, lam=1.0, slab="laplace
             m = gamma * mu
             Xm = X @ m
         eta = np.sqrt(np.maximum(X2 @ (gamma * (mu ** 2 + sigma ** 2)) + Xm ** 2 - X2 @ (m ** 2), 1e-300))
+        # (sigma enters eta, the bound and the Gaussian draws only through sigma^2 or |sigma|, as in the package)
         h = 0.25 * np.tanh(0.5 * eta) / eta
         nb = bound(X, Y, mu, sigma, gamma, eta, a0, b0, lam, slab)
         hist.append(nb)
