@@ -25,3 +25,16 @@ updates would then differ from the package's beyond the sign defect.
 ---
 
 ## Outcome
+
+**2026-12-08.** 2 RCI jobs, 50 Test 0 data sets (code `2bad27d`, `diag_rep.py --ca-emp`).
+
+- **Result:** ✅ CA criteria under the empirical prior:
+  - max |Δγ| ≤ 0.05 in **94 %** of data sets (median 0.004, worst 0.13);
+  - identical selections in **100 %**;
+  - µ of the jointly selected within 5 % in **98 %** (median 0.2 %, worst 6.7 %).
+- **Matches the prediction?** Yes: all three ≥ 90 %.
+- **What follows:**
+  - Our implementation computes what the authors' package computes, wherever the package's negative-σ defect does not
+    reach the selected coordinates.
+  - The CA1 failure under Beta(1, 1) is attributed to that defect (`PREDICTION_sigma-sign.md`), not to our updates.
+  - Stage ③ (our implementation on the battery data) can use our code with a sparse inclusion prior.
