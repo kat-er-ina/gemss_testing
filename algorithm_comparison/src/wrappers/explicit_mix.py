@@ -6,8 +6,12 @@ Family   q(beta) = sum_k pi_k prod_j [alpha_kj N(mu_kj, v_kj) + (1 - alpha_kj) d
 Prior    beta_j | gamma_j ~ (1 - gamma_j) delta_0 + gamma_j N(0, tau^2),  gamma_j ~ Bernoulli(omega),
          omega fixed, or omega ~ Beta(a0, b0) with one shared mean-field q(omega) = Beta(a, b).
 Lik.     Gaussian with fixed sigma: ell(beta) = ||y - X beta||^2 / (2 sigma^2) (no constant, Li et al.'s convention, so
-         KL(Q || posterior) = L(Q) + log Z with their log Z). The coordinate update is written for any quadratic
-         likelihood 0.5 sum_i W_i (t_i - x_i' beta)^2 so the Jaakkola-Jordan bound can be added later (stage 4, step 2).
+         KL(Q || posterior) = L(Q) + log Z with their log Z).
+         Logistic (y in {0, 1}, s = 2y - 1; sec. 50.64): component k uses the Jaakkola-Jordan bound with its own xi_k,
+         -log sigma(s a) <= 0.5 W (t - a)^2 + c,  W = 2 lam(xi), t = s / (4 lam), c = -log sigma(xi) + xi/2 - lam xi^2
+         - 1/(16 lam), lam = tanh(xi/2) / (4 xi); xi_ki^2 = E_{q_k} (x_i' beta)^2 after every sweep of component k
+         (exact CAVI step), or one common xi frozen (xi_frozen; sec. 50.64 part A).
+         Both are written as a per-component quadratic likelihood 0.5 sum_i W_ki (t_ki - x_i' beta)^2 + cst_k.
 Objective (minimised)   L(Q) = sum_k pi_k L_k - J,   J = sum_k pi_k E_{q_k} log(q_k / q)   (Li et al. Prop. 1)
          [+ KL(q(omega) || Beta(a0, b0)) when omega is learned].
 Update   d(-J)/d(theta_k) = pi_k d/d(theta_k) E_{q_k}[phi_k] with phi_k = -log r_k, r_k = pi_k q_k / q held fixed
@@ -40,20 +44,53 @@ def _softmax(a, axis):
 class ExplicitMixture:
     """State: alpha, mu, v (K, p); log weights lw (K,); q(omega) Beta(a, b) if learned."""
 
-    def __init__(self, X, y, K, sigma=1.0, tau=1.0, omega=None, a0=1.0, b0=1.0, seed=0):
+    def __init__(self, X, y, K, sigma=1.0, tau=1.0, omega=None, a0=1.0, b0=1.0, seed=0, lik="gaussian",
+                 xi_frozen=None):
         self.X = np.asarray(X, float); self.y = np.asarray(y, float)
         self.n, self.p = self.X.shape
         self.K, self.sigma, self.tau2 = K, float(sigma), float(tau) ** 2
         self.omega = omega                      # None -> learned q(omega)
         self.a0, self.b0 = a0, b0
         self.rng = np.random.default_rng(seed)
-        self.W = np.full(self.n, 1.0 / self.sigma ** 2)   # quadratic-likelihood weights and targets (Gaussian)
-        self.t = self.y.copy()
-        self.h = (self.X ** 2 * self.W[:, None]).sum(0)    # sum_i W_i x_ij^2
-        p = self.p
+        self.lik = lik
+        p, n = self.p, self.n
         self.alpha = np.full((K, p), 0.5); self.mu = np.zeros((K, p)); self.v = np.full((K, p), self.tau2)
         self.lw = np.full(K, -np.log(K))
         self.a, self.b = a0, b0
+        # per-component quadratic likelihood 0.5 sum_i W_ki (t_ki - x_i' beta)^2 + cst_k; h_kj = sum_i W_ki x_ij^2
+        self.W = np.full((K, n), 1.0 / self.sigma ** 2); self.t = np.tile(self.y, (K, 1)); self.cst = np.zeros(K)
+        self.xi = None; self.xi_frozen = None
+        if lik == "logistic":
+            self.s = 2 * self.y - 1
+            self.xi = np.ones((K, n))
+            if xi_frozen is not None:
+                self.xi_frozen = np.asarray(xi_frozen, float); self.xi[:] = self.xi_frozen[None]
+            for k in range(K):
+                self._set_quad(k)
+        self.h = self.W @ self.X ** 2
+
+    # ---------------------------------------------------------------- logistic bound
+    @staticmethod
+    def jj_lam(xi):
+        xi = np.maximum(np.abs(xi), 1e-8)
+        return np.tanh(xi / 2) / (4 * xi)
+
+    def _set_quad(self, k):
+        xi = np.maximum(np.abs(self.xi[k]), 1e-8)
+        lam = self.jj_lam(xi)
+        self.W[k] = 2 * lam
+        self.t[k] = self.s / (4 * lam)
+        self.cst[k] = float(np.sum(np.logaddexp(0.0, -xi) + xi / 2 - lam * xi ** 2 - 1.0 / (16 * lam)))
+        if hasattr(self, "h"):
+            self.h[k] = self.W[k] @ self.X ** 2
+
+    def update_xi(self, k):
+        if self.lik != "logistic" or self.xi_frozen is not None:
+            return
+        m = self.alpha[k] * self.mu[k]
+        d = self.alpha[k] * (self.v[k] + self.mu[k] ** 2) - m ** 2
+        self.xi[k] = np.sqrt((self.X @ m) ** 2 + self.X ** 2 @ d)
+        self._set_quad(k)
 
     # ---------------------------------------------------------------- prior terms
     def elog(self):
@@ -76,20 +113,43 @@ class ExplicitMixture:
             self.a, self.b = self.a0 + s, self.b0 + self.p - s
 
     # ---------------------------------------------------------------- component objectives
-    def comp_L(self, alpha=None, mu=None, v=None):
-        """L_k = E_{q_k} ell + KL(q_k || prior | q(omega)), (K,). Gaussian likelihood, ell without constant."""
+    def comp_KL(self, alpha=None, mu=None, v=None):
+        """KL(q_k || prior | q(omega)) per component, (K,)."""
         alpha = self.alpha if alpha is None else alpha
         mu = self.mu if mu is None else mu
         v = self.v if v is None else v
         a = np.clip(alpha, CLIP, 1 - CLIP)
-        m = alpha * mu
-        d = alpha * (v + mu ** 2) - m ** 2
-        R = self.t[:, None] - self.X @ m.T                                   # (n, K)
-        Eell = 0.5 * ((self.W[:, None] * R ** 2).sum(0) + (self.h[None] * d).sum(1))
         el, el1 = self.elog()
         klg = a * (np.log(a) - el) + (1 - a) * (np.log1p(-a) - el1)
         kls = alpha * 0.5 * ((v + mu ** 2) / self.tau2 - 1.0 + np.log(self.tau2 / v))
-        return Eell + (klg + kls).sum(1)
+        return (klg + kls).sum(1)
+
+    def comp_L(self, alpha=None, mu=None, v=None):
+        """L_k = E_{q_k} ell + KL(q_k || prior | q(omega)), (K,). ell: the Gaussian loss without constant, or the
+        component's logistic bound (with its constant)."""
+        alpha = self.alpha if alpha is None else alpha
+        mu = self.mu if mu is None else mu
+        v = self.v if v is None else v
+        m = alpha * mu
+        d = alpha * (v + mu ** 2) - m ** 2
+        R = self.t - m @ self.X.T                                             # (K, n)
+        Eell = 0.5 * ((self.W * R ** 2).sum(1) + (self.h * d).sum(1)) + self.cst
+        return Eell + self.comp_KL(alpha, mu, v)
+
+    def nll_true_mc(self, k, N=4096):
+        """E_{q_k} [-log p(y | beta)] for the logistic likelihood by Monte Carlo: (mean, s.e.)."""
+        g, beta = self.sample(k, N)
+        a = (g * beta) @ self.X.T                                             # (N, n)
+        val = np.logaddexp(0.0, -self.s[None] * a).sum(1)
+        return float(val.mean()), float(val.std() / np.sqrt(N))
+
+    def objective_true(self, S=16384, N=4096):
+        """L_true(Q) with the exact logistic likelihood (E_q log-lik by Monte Carlo) and its s.e."""
+        pi = np.exp(self.lw)
+        nll = np.array([self.nll_true_mc(k, N) for k in range(self.K)])
+        J, seJ = self.J_estimate(S) if self.K > 1 else (0.0, 0.0)
+        L = float(pi @ (nll[:, 0] + self.comp_KL()) - J + self.kl_omega())
+        return L, float(np.sqrt((pi ** 2 * nll[:, 1] ** 2).sum() + seJ ** 2))
 
     # ---------------------------------------------------------------- sampling and overlap terms
     def _coord_logdens(self, beta):
@@ -141,13 +201,14 @@ class ExplicitMixture:
         el, el1 = self.elog()
         lw_ = el - el1
         Xm = self.X @ (a_k * mu_k)
+        Wk, tk, hk = self.W[k], self.t[k], self.h[k]
         order = range(p) if order is None else order
         for j in order:
             xj = self.X[:, j]
             mj = a_k[j] * mu_k[j]
-            bj = xj @ (self.W * (self.t - Xm)) + self.h[j] * mj - c1[j]
-            P = self.h[j] + 1.0 / self.tau2 + 2 * c2[j]
-            P = max(P, 0.1 * (self.h[j] + 1.0 / self.tau2))
+            bj = xj @ (Wk * (tk - Xm)) + hk[j] * mj - c1[j]
+            P = hk[j] + 1.0 / self.tau2 + 2 * c2[j]
+            P = max(P, 0.1 * (hk[j] + 1.0 / self.tau2))
             v_new, mu_new = 1.0 / P, bj / P
             lg_new = lw_ + 0.5 * np.log(v_new / self.tau2) + mu_new ** 2 / (2 * v_new) - shift[j]
             if force is not None and j == force:
@@ -164,6 +225,7 @@ class ExplicitMixture:
             Xm += xj * (a_j * m_j - mj)
             a_k[j], mu_k[j], v_k[j] = a_j, m_j, v_j
         self.alpha[k], self.mu[k], self.v[k] = a_k, mu_k, v_k
+        self.update_xi(k)
         return D_k
 
     def update_weights(self, D, rho_w, floor=np.log(1e-8)):
@@ -191,12 +253,14 @@ class ExplicitMixture:
         al. App. D): initial inclusion omega (1/2 if learned), initial means alternating 0 and v_j X_j'W t, coordinate
         order natural for the first two starts, random permutations after. Returns the chosen objective."""
         a0 = 0.5 if self.omega is None else self.omega
-        vj = 1.0 / (self.h + 1.0 / self.tau2)
         best = None
         for s in range(n_starts):
             order = np.arange(self.p) if s < 2 else self.rng.permutation(self.p)
+            if self.lik == "logistic" and self.xi_frozen is None:
+                self.xi[k] = 1.0; self._set_quad(k)
+            vj = 1.0 / (self.h[k] + 1.0 / self.tau2)
             self.alpha[k] = a0; self.v[k] = vj
-            self.mu[k] = 0.0 if s % 2 == 0 else vj * (self.X.T @ (self.W * self.t))
+            self.mu[k] = 0.0 if s % 2 == 0 else vj * (self.X.T @ (self.W[k] * self.t[k]))
             for _ in range(max_sweeps):
                 A0, M0 = self.alpha[k].copy(), self.alpha[k] * self.mu[k]
                 self.update_component(k, 0, 1.0, order=order, coupled=False)
@@ -206,6 +270,7 @@ class ExplicitMixture:
             if best is None or L < best[0]:
                 best = (L, self.alpha[k].copy(), self.mu[k].copy(), self.v[k].copy())
         self.alpha[k], self.mu[k], self.v[k] = best[1], best[2], best[3]
+        self.update_xi(k)
         return best[0]
 
     def fit(self, n_iter=300, S=256, rho0=0.5, decay=30.0, rho_w0=0.5, coupled=True):
