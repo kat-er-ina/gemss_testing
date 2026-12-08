@@ -38,11 +38,15 @@ def judge(x, val, sd, rule):
 
 
 def main():
-    d = pd.concat([pd.read_csv(f) for f in glob.glob(os.path.join(sys.argv[1], "REP_*.csv")) if os.path.getsize(f) > 0],
+    pat = sys.argv[2] if len(sys.argv) > 2 else "REP_*.csv"          # second run: REP2_*.csv
+    d = pd.concat([pd.read_csv(f) for f in glob.glob(os.path.join(sys.argv[1], pat)) if os.path.getsize(f) > 0],
                   ignore_index=True)
     d = d.drop_duplicates(["test", "rep", "arm"])
     print("runs per (test, arm):", d.groupby(["test", "arm"]).size().unstack().to_string())
-    for arm in ["ours_jac", "pkg_lap", "ours_seq", "ours_jac_ent", "ours_jac_der"]:
+    if "hit_cap" in d:
+        print("share of fits hitting the iteration cap:", d.groupby(["test", "arm"]).hit_cap.mean().unstack().round(2).to_string())
+    for arm in ["ours_jac", "ours_jac_new", "ours_seq", "pkg_lap", "ours_jac_ent", "ours_jac_der", "ours_seq_der",
+                "ours_seq_qw", "ours_jac_qw"]:
         g = d[d.arm == arm]
         if g.empty:
             continue
@@ -58,12 +62,17 @@ def main():
                             n=len(x), tolerance=tol, result=res))
         print(pd.DataFrame(out).to_string(index=False))
         fails = {(r["claim"], r["metric"]) for r in out if r["result"] == "FAIL"}
-        if arm in ("ours_jac", "pkg_lap", "ours_seq", "ours_jac_ent"):
-            gg = d[(d.arm == ("pkg_gauss" if arm == "pkg_lap" else "ours_gauss")) & (d.test == 0)]
+        partners = (["pkg_gauss"] if arm == "pkg_lap" else ["ours_gauss_qw", "ours_gauss"] if arm.endswith("_qw")
+                    else ["ours_gauss"])
+        for gname in partners:
+            gg = d[(d.arm == gname) & (d.test == 0)]
+            if gg.empty:
+                continue
+            print(f"   -- Gauss partner: {gname}")
             for met, (val, sd, rule) in GAUSS.items():
                 if not gg.empty:
                     m, s, res, tol = judge(gg[met], val, sd, rule)
-                    print(f"   C5 Gauss slab ({'pkg_gauss' if arm == 'pkg_lap' else 'ours_gauss'}) {met}: paper {val:.2f} ± {sd:.2f},"
+                    print(f"   C5 Gauss slab ({gname}) {met}: paper {val:.2f} ± {sd:.2f},"
                           f" ours {m:.3f} ± {s:.3f} ({tol}) -> {res}")
             lap = g[g.test == 0].set_index("rep"); gau = gg.set_index("rep")
             ok6 = True

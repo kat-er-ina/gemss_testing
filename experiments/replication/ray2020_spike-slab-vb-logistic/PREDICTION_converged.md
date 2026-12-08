@@ -21,3 +21,23 @@
 ---
 
 ## Outcome
+
+**2026-12-08.** Second run: 160 RCI jobs, Tests 0–3 × 200 data sets (code `9e515f6`; `second_run_score.txt`).
+
+- **Result:**
+  - ✅ Converged fixed-w arms on Test 0:
+    - `ours_jac`: FDR 0.857, ℓ2 7.44, MSPE 0.282;
+    - `ours_jac_new`: about the same;
+    - `ours_seq`: FDR 0.846, ℓ2 7.01, MSPE 0.275.
+  - C2–C4 fail for all of them.
+  - ✅ Share of fits hitting the 1 000-iteration cap: `ours_jac` 38.5 % on Test 0 (92 % on Tests 1 and 3, 0 % on
+    Test 2); `ours_jac_new` and `ours_seq` 0 %.
+- **Matches the prediction?** Mostly.
+  - FDR ≥ 0.8 and ℓ2 ≥ 3: yes, and worse than the first run's stopped fits (FDR 0.73, ℓ2 1.65).
+  - "Jacobi hits the cap in ≥ 50 % of Test 0 runs": no, 38.5 % (92 % on Tests 1 and 3); the literal-γ Jacobi reading
+    converges.
+- **What follows:**
+  - The printed method, with w fixed at ½, does not reproduce Table 1 under any update reading once run to
+    convergence. The first run's better numbers came from the package's faulty stopping test.
+  - ❓ With prior odds 1 per coordinate on p = 500 > n = 250 (separable labels), the converged fits keep about 12
+    false positives with large coefficients.
