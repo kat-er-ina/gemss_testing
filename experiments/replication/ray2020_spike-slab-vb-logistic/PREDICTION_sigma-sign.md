@@ -30,3 +30,26 @@ thin, and then settle on the lower negative-σ branch. With the same objective t
 Also: if σ < 0 occurs but ours-unconstrained still disagrees (median max |Δγ| > 0.3), the sign is not the whole story.
 
 ## Outcome (appended after the run; the prediction above is not edited)
+
+**2026-12-08.** Runs: as above (50 data sets for the unconstrained arm).
+
+- **Result:**
+  - ✅ The package returns σ_j < 0 for 70.8 % of all coordinates and **61.7 % of the coordinates it selects** under
+    Beta(1, 1).
+  - ✅ Under the empirical prior: 76.5 % of all coordinates, but **0 %** of the selected ones; the negative σ fall only on
+    excluded coordinates, γ ≈ 0.
+  - ✅ Our unconstrained arm (`ours_free`: the package's objective with log|σ|, scipy L-BFGS-B without bounds) **never**
+    reaches σ < 0 (0 %). CA against the package still fails: median max |Δγ| 0.573, identical selections in 0 % of
+    data sets.
+- **Matches the prediction?** Partly.
+  - The first part holds: σ < 0 in ≥ 10 % of selected coordinates.
+  - The second part fails, and the stated falsifier "σ < 0 occurs but ours-unconstrained still disagrees" is met.
+  - With the same objective, our optimiser stays on the σ > 0 branch, while the package's ensmallen L-BFGS crosses
+    σ = 0. The −log|σ| barrier is a single point, which one line-search step can jump.
+- **What follows:**
+  - ❓ The CA1 mismatch and the package's extra inclusions under Beta(1, 1) come from its optimiser landing on the
+    negative-σ branch, where the slab term enters with the opposite sign: f(µ, −t) = f(µ, t) − 2λE_t|θ|. That is not the
+    KL objective, which requires σ > 0. We record it as a defect of the package, not of the method.
+  - Under the empirical prior the negative σ fall only on excluded coordinates, and the package and ours agree on
+    average (table in `PREDICTION_empirical-prior.md`).
+  - A per-data-set CA check under the empirical prior is the next diagnostic (`PREDICTION_ca-empirical.md`).

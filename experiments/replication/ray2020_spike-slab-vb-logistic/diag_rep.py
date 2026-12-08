@@ -5,7 +5,8 @@ Test 0 data sets as in run_rep.py. Per data set: the package start (as run_rep),
   ours_jac_emp    ours as published (Jacobi) with a0 = s_hat, b0 = p - s_hat
   ours_seq_emp    ours sequential with the same prior
   ours_free       ours package-matching (seq, feature-0 skip) with sigma unconstrained: CA vs pkg_lap_b11
-Usage: diag_rep.py --reps 0 .. 199 --free-reps 50 --out x.csv [--rscript Rscript]
+  ours_mimic_emp  (--ca-emp) ours package-matching with the empirical prior: CA vs pkg_lap_emp (PREDICTION_ca-empirical)
+Usage: diag_rep.py --reps 0 .. 199 --free-reps 50 --out x.csv [--rscript Rscript] [--ca-emp]
 """
 import argparse, os, subprocess, sys, tempfile, time
 import numpy as np, pandas as pd
@@ -52,6 +53,7 @@ def main():
     ap.add_argument("--reps", type=int, nargs="+", required=True)
     ap.add_argument("--free-reps", dest="free_reps", type=int, default=50)
     ap.add_argument("--rscript", default="Rscript")
+    ap.add_argument("--ca-emp", dest="ca_emp", action="store_true", help="PREDICTION_ca-empirical.md: only the CA arm")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     rows = []
@@ -69,6 +71,8 @@ def main():
         arms = [("ours_jac_emp", dict(mode="jacobi", a0=a0, b0=b0)), ("ours_seq_emp", dict(mode="seq", a0=a0, b0=b0))]
         if r < a.free_reps:
             arms.append(("ours_free", dict(mode="seq", skip_first=True, sigma_free=True)))
+        if a.ca_emp and r < a.free_reps:                    # PREDICTION_ca-empirical.md
+            arms = [("ours_mimic_emp", dict(mode="seq", skip_first=True, a0=a0, b0=b0))]
         for arm, kw in arms:
             t0 = time.perf_counter()
             f = svb.fit(X, Y, Rr["mu0"], np.ones(P), Rr["g0"], order, **kw)
@@ -76,8 +80,8 @@ def main():
                        neg_sigma_all=float((f["sigma"] < 0).mean()),
                        neg_sigma_sel=float((f["sigma"][f["gamma"] > 0.5] < 0).mean()) if (f["gamma"] > 0.5).any() else 0.0,
                        **metrics(X, th, f["mu"], np.abs(f["sigma"]), f["gamma"]))
-            if arm == "ours_free":
-                pg, pm = Rr["b11_gamma"], Rr["b11_mu"]
+            if arm in ("ours_free", "ours_mimic_emp"):
+                pg, pm = (Rr["b11_gamma"], Rr["b11_mu"]) if arm == "ours_free" else (Rr["emp_gamma"], Rr["emp_mu"])
                 so, sp = f["gamma"] > 0.5, pg > 0.5
                 both = so & sp
                 row.update(ca_max_dgamma=float(np.max(np.abs(f["gamma"] - pg))), ca_same_sel=bool((so == sp).all()),
