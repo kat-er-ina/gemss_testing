@@ -1,0 +1,19 @@
+#!/bin/bash
+# Second replication run (after the audit): converged readings and q(w). Tests 0-3 x replicates 0-199, 5 per job.
+set -u
+BASE=$HOME/amvi_compare
+G=$BASE/gemss_testing/experiments/replication/ray2020_spike-slab-vb-logistic
+R=$BASE/results/replication/ray2020_run2
+L=$BASE/logs/replication
+mkdir -p $R $L
+HDR="echo host=\$(hostname); cd $G; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; \
+. /etc/profile >/dev/null 2>&1; type module >/dev/null 2>&1 || . /opt/ohpc/admin/lmod/lmod/init/bash; \
+export MODULEPATH=/opt/ohpc/pub/modulefiles; module load R/4.2.1-foss-2022a; export R_LIBS_USER=\$HOME/R/lib-4.2.1; \
+command -v Rscript || exit 3; unset PYTHONPATH"
+for t in 0 1 2 3; do for c in $(seq 0 39); do
+  r0=$((5 * c)); r1=$((5 * c + 4)); tag=REP2_t${t}_r$(printf %03d $r0)
+  id=$(sbatch -p cpu -c 1 --mem=4G -t 8:00:00 -J rep_$tag -o "$L/${tag}_%j.out" --parsable \
+       --wrap "$HDR; ../../../.venv/bin/python run_rep.py --second --tests $t --reps $(seq -s ' ' $r0 $r1) --out $R/$tag.csv") \
+    && echo "$id $tag" >> $L/jobids.txt || echo "FAILED $tag" >> $L/jobids.txt
+done; done
+echo "submitted: $(grep -vc FAILED $L/jobids.txt)  failed: $(grep -c FAILED $L/jobids.txt)"

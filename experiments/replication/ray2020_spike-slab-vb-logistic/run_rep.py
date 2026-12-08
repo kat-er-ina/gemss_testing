@@ -106,7 +106,7 @@ def metrics(X, th, mu, sigma, gamma):
     mspe = float(np.sqrt(np.mean((1 / (1 + np.exp(-(X @ thh))) - 1 / (1 + np.exp(-(X @ th)))) ** 2)))
     cov, length = np.zeros(len(th)), np.zeros(len(th))
     for j in range(len(th)):
-        lo, hi = shortest_interval(gamma[j], mu[j], max(sigma[j], 1e-12))
+        lo, hi = shortest_interval(gamma[j], mu[j], max(abs(sigma[j]), 1e-12))     # |sigma| (audit 2026-12-08)
         cov[j] = float(lo <= th[j] <= hi); length[j] = hi - lo
     return dict(tpr=tp / max(true.sum(), 1), fdr=fp / (tp + fp) if tp + fp else 0.0, l2=l2, mspe=mspe,
                 n_sel=int(sel.sum()), cov_nz=float(cov[true].mean()), len_nz=float(length[true].mean()),
@@ -119,6 +119,7 @@ def main():
     ap.add_argument("--reps", type=int, nargs="+", required=True)
     ap.add_argument("--rscript", default="Rscript")
     ap.add_argument("--no-r", dest="no_r", action="store_true")
+    ap.add_argument("--second", action="store_true", help="second run after the audit (converged readings, q(w))")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     rows = []
@@ -134,17 +135,29 @@ def main():
                     f = R[sl]
                     rows.append(dict(test=t, rep=r, seed=seed, arm=arm, n_iter=np.nan, secs=f["secs"],
                                      **metrics(X, th, f["mu"], f["sigma"], f["gamma"])))
-            arms = [("ours_jac", dict(slab="laplace", mode="jacobi")),
-                    ("ours_seq", dict(slab="laplace", mode="seq")),
-                    ("ours_jac_der", dict(slab="laplace", mode="jacobi", const="derived")),
-                    ("ours_gauss", dict(slab="gaussian", mode="seq")),
-                    ("ours_jac_ent", dict(slab="laplace", mode="jacobi", stop="entropy"))]
-            if t == 0 and r < 50:
-                arms.append(("ours_mimic", dict(slab="laplace", mode="seq", skip_first=True)))
+            if a.second:                                    # second run (after the audit, 2026-12-08): converged
+                cv = dict(stop="entropy", eta_init="start")
+                arms = [("ours_jac", dict(slab="laplace", mode="jacobi", **cv)),
+                        ("ours_jac_new", dict(slab="laplace", mode="jacobi", jac_gamma="new", **cv)),
+                        ("ours_seq", dict(slab="laplace", mode="seq", **cv)),
+                        ("ours_gauss", dict(slab="gaussian", mode="seq", **cv)),
+                        ("ours_seq_der", dict(slab="laplace", mode="seq", const="derived", **cv)),
+                        ("ours_seq_qw", dict(slab="laplace", mode="seq", w_mode="vb", **cv)),
+                        ("ours_jac_qw", dict(slab="laplace", mode="jacobi", w_mode="vb", **cv)),
+                        ("ours_gauss_qw", dict(slab="gaussian", mode="seq", w_mode="vb", **cv))]
+            else:
+                arms = [("ours_jac", dict(slab="laplace", mode="jacobi")),
+                        ("ours_seq", dict(slab="laplace", mode="seq")),
+                        ("ours_jac_der", dict(slab="laplace", mode="jacobi", const="derived")),
+                        ("ours_gauss", dict(slab="gaussian", mode="seq")),
+                        ("ours_jac_ent", dict(slab="laplace", mode="jacobi", stop="entropy"))]
+                if t == 0 and r < 50:
+                    arms.append(("ours_mimic", dict(slab="laplace", mode="seq", skip_first=True)))
             for arm, kw in arms:
                 t0 = time.perf_counter()
                 f = svb.fit(X, Y, R["mu0"], np.ones(P), R["g0"], R["ord"], **kw)
                 row = dict(test=t, rep=r, seed=seed, arm=arm, n_iter=f["n_iter"], secs=time.perf_counter() - t0,
+                           hit_cap=f.get("hit_cap"), elbo=f.get("elbo"),
                            **metrics(X, th, f["mu"], f["sigma"], f["gamma"]))
                 if arm == "ours_mimic" and not a.no_r:      # CA1 against pkg_lap (same data, start and order)
                     pk = R["laplace"]

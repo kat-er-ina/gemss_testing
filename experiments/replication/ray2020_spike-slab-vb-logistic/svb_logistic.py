@@ -21,7 +21,7 @@ Stopping (A2): max change of the binary entropy (log2) of gamma <= tol, or (afte
 import math
 import numpy as np
 from scipy.optimize import minimize
-from scipy.special import erf
+from scipy.special import erf, digamma
 
 SQ2PI = math.sqrt(2.0 / math.pi)
 LOG_SQRT_PI_2 = 0.5 * math.log(math.pi / 2.0)
@@ -62,8 +62,41 @@ def lap_min(mu0, s0, c_sq, c_lin, lam, sigma_free=False):
     return float(r.x[0]), float(r.x[1]), float(r.fun)
 
 
+def lap_value(mu, s, c_sq, c_lin, lam):
+    """Vectorised per-coordinate objective f (same as lap_obj's value)."""
+    s = np.abs(s)
+    return ((lam * erf(mu / (math.sqrt(2.0) * s)) + c_lin) * mu + c_sq * (mu ** 2 + s ** 2) - np.log(s)
+            + s * lam * SQ2PI * np.exp(-0.5 * (mu / s) ** 2))
+
+
+def elbo(X, Y, mu, sigma, gamma, a0, b0, lam, slab, w_mode="fixed"):
+    """The surrogate ELBO of the paper's model (audit, 2026-12-08): the Jaakkola-Jordan bound at the optimal eta, minus
+    KL(q || prior) with the exact Laplace KL (incl. 1/2 log(2/pi)); w fixed at a0/(a0+b0) (printed eq. 12) or, for
+    w_mode='vb', the Beta-Bernoulli terms with q(w) = Beta(a0 + sum gamma, b0 + p - sum gamma). Diagnostics only."""
+    s = np.abs(sigma); m = gamma * mu; Xm = X @ m; X2 = X ** 2
+    eta = np.sqrt(np.maximum(X2 @ (gamma * (mu ** 2 + s ** 2)) + Xm ** 2 - X2 @ (m ** 2), 1e-300))
+    lik = np.sum(-np.log1p(np.exp(-eta)) - 0.5 * eta) + (Y - 0.5) @ Xm
+    if slab == "laplace":
+        Eabs = s * SQ2PI * np.exp(-0.5 * (mu / s) ** 2) + mu * erf(mu / (math.sqrt(2.0) * s))
+        kl_slab = lam * Eabs - np.log(lam * s) + 0.5 * math.log(2.0 / math.pi) - 0.5
+    else:
+        kl_slab = 0.5 * ((s ** 2 + mu ** 2) / lam ** 2 - 1.0) - np.log(s / lam)
+    eps = 1e-300
+    if w_mode == "vb":
+        a, b = a0 + gamma.sum(), b0 + len(gamma) - gamma.sum()
+        Elw, El1w = digamma(a) - digamma(a + b), digamma(b) - digamma(a + b)
+        from scipy.special import betaln
+        kl_w = betaln(a0, b0) - betaln(a, b) + (a - a0) * digamma(a) + (b - b0) * digamma(b) - (a + b - a0 - b0) * digamma(a + b)
+    else:
+        w = a0 / (a0 + b0); Elw, El1w, kl_w = math.log(w), math.log(1 - w), 0.0
+    kl_bern = np.sum(gamma * (np.log(gamma + eps) - Elw) + (1 - gamma) * (np.log(1 - gamma + eps) - El1w))
+    return float(lik - kl_bern - gamma @ kl_slab - kl_w)
+
+
 def bound(X, Y, mu, sigma, gamma, eta, a0, b0, lam, slab):
-    """The package's variational bound expression (for its stopping test only)."""
+    """The package's variational bound expression (for its stopping test only). As the audit (2026-12-08) found, it is
+    not the ELBO of the model: the sign of the log1p(e^-eta) term is flipped and the erf term lacks its factor mu --
+    both copied from the package's fit_logit.cpp."""
     m = gamma * mu
     yx = (Y - 0.5) @ X
     eps = np.finfo(float).eps
@@ -79,24 +112,34 @@ def bound(X, Y, mu, sigma, gamma, eta, a0, b0, lam, slab):
 
 
 def fit(X, Y, mu0, sigma0, gamma0, order, a0=1.0, b0=1.0, lam=1.0, slab="laplace", mode="jacobi", const="printed",
-        skip_first=False, max_iter=1000, tol=1e-5, stop="package", sigma_free=False):
+        skip_first=False, max_iter=1000, tol=1e-5, stop="package", sigma_free=False, eta_init="one",
+        jac_gamma="old", w_mode="fixed"):
+    """eta_init: 'one' (the package: eta = 1 in the first sweep) or 'start' (Algorithm 1 and the p. 6-7 text: eta from
+    the initial values before the first update). jac_gamma (Jacobi only): 'old' (gamma from the iteration's objective,
+    old mu_k in the cross term) or 'new' (the literal update_alpha(mu, sigma, gamma, ...) after the loop: new mu_k, old
+    gamma_k). w_mode: 'fixed' (printed eq. 12: log(a0/b0)) or 'vb' (mean-field q(w) = Beta(a0 + sum gamma,
+    b0 + p - sum gamma): log-odds digamma(a0 + sum gamma) - digamma(b0 + p - sum gamma), refreshed every iteration)."""
     X = np.asarray(X, float); Y = np.asarray(Y, float)
     n, p = X.shape
     mu, sigma, gamma = np.array(mu0, float), np.array(sigma0, float), np.array(gamma0, float)
     order = np.asarray(order, int)
     X2 = X ** 2
     yx = (Y - 0.5) @ X
-    eta = np.ones(n)
-    h = 0.25 * np.tanh(0.5 * eta) / eta
-    lodds = math.log(a0) - math.log(b0)
-    if slab == "laplace":
-        lodds += math.log(lam) + 0.5 + (LOG_SQRT_PI_2 if const == "derived" else 0.0)
-    else:
-        lodds -= math.log(lam)
     m = gamma * mu
     Xm = X @ m
+    if eta_init == "start":
+        eta = np.sqrt(np.maximum(X2 @ (gamma * (mu ** 2 + sigma ** 2)) + Xm ** 2 - X2 @ (m ** 2), 1e-300))
+    else:
+        eta = np.ones(n)
+    h = 0.25 * np.tanh(0.5 * eta) / eta
+    slab_c = (math.log(lam) + 0.5 + (LOG_SQRT_PI_2 if const == "derived" else 0.0)) if slab == "laplace" else -math.log(lam)
+    prior_lo = lambda g: (digamma(a0 + g.sum()) - digamma(b0 + len(g) - g.sum())) if w_mode == "vb" \
+        else (math.log(a0) - math.log(b0))
+    lodds = prior_lo(gamma) + slab_c
     old_entr, old_bound, hist, it = entropy2(gamma), 0.0, [], 0
     for it in range(1, max_iter + 1):
+        if w_mode == "vb":
+            lodds = prior_lo(gamma) + slab_c
         c_sq = h @ X2
         if slab == "gaussian":
             sigma = 1.0 / np.sqrt(2 * c_sq + 1.0 / lam ** 2)
@@ -122,6 +165,10 @@ def fit(X, Y, mu0, sigma0, gamma0, order, a0=1.0, b0=1.0, lam=1.0, slab="laplace
                 new_mu, new_s = mu.copy(), sigma.copy()
                 for j in range(p):
                     new_mu[j], new_s[j], fmins[j] = lap_min(mu[j], sigma[j], c_sq[j], c_lin_all[j], lam, sigma_free)
+                if jac_gamma == "new":                       # literal update_alpha(mu_new, sigma_new, gamma_old)
+                    Xm2 = X @ (gamma * new_mu)
+                    c_lin2 = 2 * ((h[:, None] * X) * (Xm2[:, None] - X * (gamma * new_mu)[None, :])).sum(0) - yx
+                    fmins = lap_value(new_mu, new_s, c_sq, c_lin2, lam)
                 mu, sigma = new_mu, new_s
                 gnew = sigmoid(lodds - fmins)
             else:
@@ -143,4 +190,6 @@ def fit(X, Y, mu0, sigma0, gamma0, order, a0=1.0, b0=1.0, lam=1.0, slab="laplace
         if stop == "package" and it > 6 and nb > old_bound:   # the package's test (its i > 5 with 0-based i)
             break
         old_bound, old_entr = nb, new_entr
-    return dict(mu=mu, sigma=sigma, gamma=gamma, n_iter=it, bound=hist)
+    converged = bool(np.max(np.abs(entropy2(gamma) - old_entr)) <= tol) if it < max_iter else False
+    return dict(mu=mu, sigma=sigma, gamma=gamma, n_iter=it, bound=hist, hit_cap=(it >= max_iter),
+                elbo=elbo(X, Y, mu, sigma, gamma, a0, b0, lam, slab, w_mode))

@@ -49,3 +49,25 @@ Run only as "with our change", reported beside the as-published run:
 - **2026-12-06, package detail (source reading, before any run).** `svb.fit` passes a user-supplied `update_order`
   unchanged to C++, which indexes from 0, while its documentation says "a permutation of 1:ncol(X)". We pass the
   0-based order, as its own default path does.
+- **2026-12-08, after the first run and the independent audit (`audit/AUDIT.md`).**
+  - **What was known:**
+    - the first run's scores (`first_run_score.txt`): every arm fails C2–C4, the package included;
+    - the diagnostics: the empirical prior reproduces FDR and MSPE; the package returns σ < 0; CA passes under the
+      empirical prior;
+    - the audit.
+  - **Changes**, for a **second run**; the first-run scores stay on record:
+    - **A2 changed:** stopping by the entropy rule only. The package's bound-rise test stops unconverged fits: its
+      bound has the sign of the log1p(e^{−η}) term flipped and lacks µ in the erf term, as in the package's C++.
+    - **η from the initial values before the first update** in the as-published readings (Algorithm 1 and the
+      p. 6–7 text); the first run used η = 1 as the package does.
+    - **R1 revised:** the paper is internally inconsistent, since the p. 6–7 text describes sequential CAVI and
+      Algorithm 1 parallel updates. Both are as-published readings, and the verdict takes the one more favourable to
+      the method (rules §2.2).
+    - **New reading R4:** the Jacobi γ cross term literally after the loop, with new µ_k (`ours_jac_new`), besides the
+      iteration's objective (`ours_jac`).
+    - **Metric fix:** the credible intervals use |σ|. The package returns σ < 0, so the first run's package-arm
+      interval numbers (C7–C10 for `pkg_*`) were wrong; ours were unaffected.
+    - **Diagnostic reading:** mean-field q(w) for the Beta(a0, b0) hyperprior (`*_qw`), a reading beyond the printed
+      eq. (12) (`PREDICTION_qw.md`).
+  - The claims and tolerances are unchanged.
+
