@@ -19,7 +19,7 @@ fixed prior. So the paper's own comparison of the two slabs mixes two priors.
 | C6 ordering Lap < Gauss (FDR, ℓ2, MSPE) | ordering | Lap better on all three | Lap worse on ℓ2 and MSPE, FDR level | CI excluding 0 | **fail** |
 | C7 Test 0 coverage / length, non-zero | absolute | 1.00 / 2.87 | 0.00 / 0.95 | bound / ± 0.027 | fail / fail |
 | C7 Test 0 coverage / length, zero | absolute | 1.00 / 0.00 | 0.975 / 0.41 | bound / ≤ 0.005 | undecidable / fail |
-| C8–C10 (Tests 1–3) | absolute | Table 2 | see `second_run_score.txt` | mean / bound / length rules | 2 pass (zero-coefficient coverage in Tests 1 and 3), rest fail |
+| C8–C10 (Tests 1–3) | absolute | Table 2 | see `second_run_score.txt` | mean / bound / length rules | 3 pass (Test 1 non-zero coverage 0.79 vs 0.82; zero-coefficient coverage in Tests 1 and 2), the other 9 fail |
 
 The other as-published readings are no better:
 - `ours_jac`, Algorithm 1: 3 of 21 claims pass, and 38.5 % of Test 0 fits hit the 1 000-iteration cap;
