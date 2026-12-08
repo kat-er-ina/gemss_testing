@@ -1,4 +1,6 @@
-"""Mixture of explicit-inclusion (point-mass spike-and-slab) components: option C stage 4 (plan sec. 50.60).
+"""GEMSS-pm: GEMSS's joint fit with explicit-inclusion (point-mass spike-and-slab) components; option C stage 4
+(plan secs. 50.60-50.63). Named against GEMSS-sss (Gaussian components, structured prior of size D). Li et al.'s
+family, not their solver.
 
 Family   q(beta) = sum_k pi_k prod_j [alpha_kj N(mu_kj, v_kj) + (1 - alpha_kj) delta_0]   (Li et al. 2026, eq. 4)
 Prior    beta_j | gamma_j ~ (1 - gamma_j) delta_0 + gamma_j N(0, tau^2),  gamma_j ~ Bernoulli(omega),
