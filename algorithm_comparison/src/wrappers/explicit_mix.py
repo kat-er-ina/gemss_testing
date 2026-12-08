@@ -184,6 +184,28 @@ class ExplicitMixture:
                 self.update_component(k, 0, 1.0, force=f, coupled=False)
         self.update_omega()
 
+    def meanfield_multistart(self, k, n_starts=10, max_sweeps=1500, tol=1e-8):
+        """Component k <- the lowest-objective uncoupled single fit over n_starts CAVI runs (plan sec. 50.62; Li et
+        al. App. D): initial inclusion omega (1/2 if learned), initial means alternating 0 and v_j X_j'W t, coordinate
+        order natural for the first two starts, random permutations after. Returns the chosen objective."""
+        a0 = 0.5 if self.omega is None else self.omega
+        vj = 1.0 / (self.h + 1.0 / self.tau2)
+        best = None
+        for s in range(n_starts):
+            order = np.arange(self.p) if s < 2 else self.rng.permutation(self.p)
+            self.alpha[k] = a0; self.v[k] = vj
+            self.mu[k] = 0.0 if s % 2 == 0 else vj * (self.X.T @ (self.W * self.t))
+            for _ in range(max_sweeps):
+                A0, M0 = self.alpha[k].copy(), self.alpha[k] * self.mu[k]
+                self.update_component(k, 0, 1.0, order=order, coupled=False)
+                if max(np.max(np.abs(self.alpha[k] - A0)), np.max(np.abs(self.alpha[k] * self.mu[k] - M0))) < tol:
+                    break
+            L = float(self.comp_L()[k])
+            if best is None or L < best[0]:
+                best = (L, self.alpha[k].copy(), self.mu[k].copy(), self.v[k].copy())
+        self.alpha[k], self.mu[k], self.v[k] = best[1], best[2], best[3]
+        return best[0]
+
     def fit(self, n_iter=300, S=256, rho0=0.5, decay=30.0, rho_w0=0.5, coupled=True):
         trace = []
         for t in range(n_iter):

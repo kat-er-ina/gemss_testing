@@ -10,6 +10,7 @@ Exact  our enumeration of 1,024 supports; log Z checked against their amvi.exact
 Rows   KL = L(Q) + log Z (J on 16,384 fresh draws per component) with its s.e.; grouped support TV (the 3 or 6
        grouped predictors); PIP error (mean over all p); number of distinct supports with weight >= 0.01; seconds;
        their saved KL / TV / PIP error for mean field and their mixture.
+Start  --start ms (sec. 50.62): component 1 from the best of 10 uncoupled single fits; the others screened.
 Usage  stage4_li_check.py --cells g1_0.7 g1_0.9 g2_0.7 g2_0.9 g2_0.99 --out x.csv [--amvi .../src] [--reps 0..49]
 """
 import argparse, csv, json, os, sys, time
@@ -39,6 +40,8 @@ def main():
     ap.add_argument("--K", type=int, default=10)
     ap.add_argument("--n-iter", type=int, default=300)
     ap.add_argument("--S", type=int, default=256)
+    ap.add_argument("--start", default="screened", choices=["screened", "ms"],
+                    help="ms: component 1 from the best of 10 uncoupled single fits (sec. 50.62), others screened")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     sys.path.insert(0, os.path.join(a.amvi, "src"))
@@ -77,6 +80,8 @@ def main():
                 m = em.ExplicitMixture(X, y, K=K, sigma=c["sigma"], tau=c["tau"], omega=c["omega"],
                                        seed=c["numerical_seed"])
                 m.init_screened(sweeps=30)
+                if a.start == "ms":
+                    out[f"our_{tag}_start_L"] = m.meanfield_multistart(0)
                 m.fit(n_iter=a.n_iter if K > 1 else 200, S=a.S, coupled=K > 1)
                 secs = time.perf_counter() - t0
                 L, se = m.objective(S=16384)
