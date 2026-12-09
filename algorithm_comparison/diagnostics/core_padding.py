@@ -665,16 +665,71 @@ def pm_analyze(a):
             secs=("fit_seconds", "median")).round(3).to_string())
 
 
+def pmnoise_analyze(a):
+    """Sec. 50.70 readings (fixed before the run; COMPARISON_PLAN sec. 50.70). Regression, tau 1. Per noise arm (learn,
+    lasso), with the sec. 50.69 entries (PM_* in --dir2) and the shootout (--ref-dir) for context:
+      1 K 12 eligible (sec. 50.53 rule)      2 K 1 not dominated in (found, union) by sparsevb or SuSiE
+      3 K 12 found > K 1 found               4 median sigma_hat / sigma_true in [0.67, 1.5] on each dataset (K 12)
+    PASS if an arm meets all four; choice: higher K 12 found, within 0.1 the learned arm."""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40)
+    src = [(a.ref_dir, pat) for pat in SHOOTOUT_PATS] + [(a.dir, "PM_*.csv")] + ([(a.dir2, "PM_*.csv")] if a.dir2 else [])
+    t, r = shootout_tables(src)
+    t, r = t[t.task == "regression"], r[r.task == "regression"]
+    print(t.round(3).to_string(index=False)); print()
+    print(r.round(2).sort_values(["eligible", "found"], ascending=[False, False]).to_string(index=False))
+    d = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(a.dir, "PM_*.csv"))) if os.path.getsize(f) > 0],
+                  ignore_index=True)
+    d["ratio"] = d.sigma_hat / d.sigma_true
+    print("\nsigma_hat / sigma_true (median, min, max) and sigma_true median:")
+    print(d.groupby(["prior", "dataset"]).agg(ratio_med=("ratio", "median"), ratio_min=("ratio", "min"),
+                                               ratio_max=("ratio", "max"), sigma_true=("sigma_true", "median"),
+                                               sigma_hat=("sigma_hat", "median")).round(3).to_string())
+    R = r.set_index("method")
+    refs = [R.loc[m] for m in ("sparsevb", "susie") if m in R.index]
+    passed = {}
+    for arm in ("learn", "lasso"):
+        k12, k1 = f"gemsspm_K12_tau1_{arm}", f"gemsspm_K1_tau1_{arm}"
+        if k12 not in R.index or k1 not in R.index:
+            print(f"  {arm}: incomplete"); continue
+        c1 = bool(R.loc[k12].eligible)
+        x = R.loc[k1]
+        c2 = not any((q.found >= x.found) and (q.union <= x.union) and ((q.found > x.found) or (q.union < x.union))
+                     for q in refs)
+        c3 = bool(R.loc[k12].found > x.found)
+        rr = d[d.prior == k12].groupby("dataset").ratio.median()
+        c4 = bool(len(rr) == 2 and ((rr >= 0.67) & (rr <= 1.5)).all())
+        ok = c1 and c2 and c3 and c4
+        if ok:
+            passed[arm] = float(R.loc[k12].found)
+        print(f"  {arm}: 1 K12 eligible {c1}; 2 K1 ({x.found:.2f}, {x.union:.1f}) not dominated {c2}; 3 K12 "
+              f"{R.loc[k12].found:.2f} > K1 {x.found:.2f} {c3}; 4 sigma ratio " + ", ".join(f"{k} {v:.2f}" for k, v in rr.items())
+              + f" {c4} -> {'PASS' if ok else 'FAIL'}")
+    if passed:
+        best = max(passed, key=passed.get)
+        if "learn" in passed and passed["learn"] >= passed[best] - 0.1:
+            best = "learn"
+        print(f"\nSUMMARY PASS; chosen arm: {best}")
+    else:
+        print("\nSUMMARY FAIL")
+    if "union_w01" in d:
+        print("\nweight >= 0.01 readout (descriptive):")
+        print(d.groupby(["prior", "dataset"]).agg(
+            n_comp_w01=("n_comp_w01", "mean"), union=("union_direct", "mean"), union_w01=("union_w01", "mean"),
+            found=("planted_found_union", "mean"), found_w01=("found_w01", "mean"),
+            secs=("fit_seconds", "median")).round(3).to_string())
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze",
-                                     "ssl-analyze", "sweep-analyze", "shootout-analyze", "pm-analyze"])
+                                     "ssl-analyze", "sweep-analyze", "shootout-analyze", "pm-analyze", "pmnoise-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
     ap.add_argument("--out")
     ap.add_argument("--dir")
     ap.add_argument("--ref-dir", dest="ref_dir", help="sec. 50.68: the sec. 50.53 shootout files")
+    ap.add_argument("--dir2", help="sec. 50.70: the sec. 50.69 GEMSS-pm files (context)")
     ap.add_argument("--prior", choices=["mc", "exact", "ss", "ssl", "mom", "adopted"], default="mc",
                     help="sec. 50.43; ssl: sec. 50.48; mom, adopted (regression default): sec. 50.53")
     ap.add_argument("--mom-tau", dest="mom_tau", type=float, default=1.0, help="sec. 50.53: MOM slab scale")
@@ -692,7 +747,8 @@ def main():
     a = ap.parse_args()
     {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
      "supports-analyze": supports_analyze, "slab-analyze": slab_analyze, "ssl-analyze": ssl_analyze,
-     "sweep-analyze": sweep_analyze, "shootout-analyze": shootout_analyze, "pm-analyze": pm_analyze}[a.mode](a)
+     "sweep-analyze": sweep_analyze, "shootout-analyze": shootout_analyze, "pm-analyze": pm_analyze,
+     "pmnoise-analyze": pmnoise_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":
