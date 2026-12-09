@@ -16,11 +16,17 @@ Methods
             Bernoulli or Gaussian (sigma 1) likelihood + log(p/D - 1) per expected open gate (the prior log-odds of
             theta = D/p) + w^2 / 2 (slab s.d. 1), Adam lr 0.05, 3000 full-batch steps, 12 restarts. Per restart:
             features whose deterministic gate min(1, max(0, sigmoid(log a)(zeta - gamma) + gamma)) is > 0.
+  gemsspm   sec. 50.68: GEMSS-pm (src/wrappers/explicit_mix.py), K components (12; 1 descriptive), slab s.d. tau,
+            adaptive rate omega ~ Beta(1, 1) with shared q(omega), no intercept; logistic via the per-component JJ bound
+            (updated xi), Gaussian with sigma 1 ('parity') or sqrt(1/5) ('oracle'). Start: init_screened(30) + component 1
+            from meanfield_multistart (sec. 50.63); fit 300 iterations, S 256. Solution k = {j : alpha_kj >= 0.5}, all K
+            components; max |coef| = max |mu_kj| over selected (k, j) (stricter than amvi's |alpha mu|). Descriptive:
+            the readout over components with weight >= 0.01 (n_comp_w01, share2_w01, union_w01, found_w01).
 Data: core_padding's labels (real / semi / semireg) on the standardised X of diabetes or preterm.
 Rows: the battery columns of core_padding count (per-solution counts, union, planted found with near-duplicates
 |r| >= 0.9, max |coef|, padding 0 by construction).
-Usage: shootout.py --method susie|sparsevb|amvi|l0 --dataset diabetes --labels real|semi|semireg --seeds ... --out x.csv
-       [--amvi-sigma parity|oracle] [--amvi-src DIR] [--rscript Rscript]
+Usage: shootout.py --method susie|sparsevb|amvi|l0|gemsspm --dataset diabetes --labels real|semi|semireg --seeds ... --out x.csv
+       [--amvi-sigma parity|oracle] [--amvi-src DIR] [--rscript Rscript] [--pm-K 12 --pm-tau 1 --pm-sigma parity|oracle]
 """
 import argparse, math, os, subprocess, sys, tempfile, time
 import numpy as np, pandas as pd
@@ -141,7 +147,30 @@ def fit_l0(X, y, task, seed, a):
     return dict(counts=[len(s) for s in sets], sets=sets, union=set().union(*sets), max_coef=mx, extra={})
 
 
-FIT = dict(susie=fit_susie, sparsevb=fit_sparsevb, amvi=fit_amvi, l0=fit_l0)
+def fit_gemsspm(X, y, task, seed, a):
+    sys.path.insert(0, os.path.join(ROOT, "src", "wrappers"))
+    import explicit_mix as em
+    sigma = 1.0 if a.pm_sigma == "parity" else math.sqrt(1.0 / 5.0)
+    m = em.ExplicitMixture(X, y, K=a.pm_K, sigma=sigma, tau=a.pm_tau, omega=None, a0=1.0, b0=1.0, seed=seed,
+                           lik="logistic" if task == "classification" else "gaussian")
+    if a.pm_K > 1:
+        m.init_screened(sweeps=30)
+    m.meanfield_multistart(0)
+    m.fit(n_iter=300 if a.pm_K > 1 else 200, S=256, coupled=a.pm_K > 1)
+    w = np.exp(m.lw)
+    sets = [set(np.flatnonzero(m.alpha[k] >= 0.5).tolist()) for k in range(m.K)]
+    sel = [(k, j) for k in range(m.K) for j in sets[k]]
+    keep = [k for k in range(m.K) if w[k] >= 0.01]
+    return dict(counts=[len(s_) for s_ in sets], sets=sets, union=set().union(*sets),
+                max_coef=float(max(abs(m.mu[k, j]) for k, j in sel)) if sel else 0.0,
+                sets_w01=[sets[k] for k in keep],
+                extra=dict(components=m.K, weights=";".join(f"{v:.4g}" for v in w), pm_tau=a.pm_tau,
+                           pm_sigma=a.pm_sigma if task == "regression" else "", omega_mean=m.a / (m.a + m.b),
+                           max_alpha_mu=float(np.abs(m.alpha * m.mu).max()), n_comp_w01=len(keep),
+                           share2_w01=float(np.mean([len(sets[k]) >= 2 for k in keep])) if keep else 0.0))
+
+
+FIT = dict(susie=fit_susie, sparsevb=fit_sparsevb, amvi=fit_amvi, l0=fit_l0, gemsspm=fit_gemsspm)
 
 
 def main():
@@ -154,6 +183,10 @@ def main():
     ap.add_argument("--amvi-src", dest="amvi_src",
                     default=os.path.expanduser("~/amvi_compare/adaptive-mixture-spike-slab/src"))
     ap.add_argument("--rscript", default="Rscript")
+    ap.add_argument("--pm-K", dest="pm_K", type=int, default=12, help="sec. 50.68: GEMSS-pm components")
+    ap.add_argument("--pm-tau", dest="pm_tau", type=float, default=1.0, help="sec. 50.68: GEMSS-pm slab s.d.")
+    ap.add_argument("--pm-sigma", dest="pm_sigma", choices=["parity", "oracle"], default="parity",
+                    help="sec. 50.68: GEMSS-pm noise s.d. in regression (1 or sqrt(1/5))")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     from d_select import real_data
@@ -177,6 +210,11 @@ def main():
         cnt = np.array(r["counts"])
         hit = lambda S: int(sum(any(abs(R[e, j]) >= 0.9 for j in S) for e in eff)) if len(eff) else np.nan
         prior = a.method + (f"_{a.amvi_sigma}" if a.method == "amvi" else "")
+        if a.method == "gemsspm":
+            prior = f"gemsspm_K{a.pm_K}_tau{a.pm_tau:g}" + ("_oracle" if task == "regression" and a.pm_sigma == "oracle" else "")
+            sw = r.pop("sets_w01")
+            uw = set().union(*sw) if sw else set()
+            r["extra"].update(union_w01=len(uw), found_w01=hit(uw))
         rows.append(dict(dataset=a.dataset, labels=a.labels, prior=prior, var_spike=np.nan, var_slab=np.nan,
                          ssl_lam0=np.nan, ssl_lam1=np.nan, seed=seed, n=n, p=p,
                          median_count=float(np.median(cnt)) if len(cnt) else 0.0,
@@ -188,7 +226,7 @@ def main():
                          planted_found_median=float(np.median([hit(S) for S in r["sets"]])) if len(eff) and r["sets"] else np.nan,
                          counts=";".join(map(str, cnt)), solutions="|".join(",".join(map(str, sorted(S))) for S in r["sets"]),
                          planted=";".join(map(str, eff)), fit_seconds=secs, **r["extra"]))
-        print(f"  {a.method} {a.dataset} {a.labels} seed {seed}: counts {list(cnt)[:12]} union {len(r['union'])}"
+        print(f"  {a.method} {a.dataset} {a.labels} seed {seed}: counts {[int(c) for c in cnt[:12]]} union {len(r['union'])}"
               + (f" planted found {rows[-1]['planted_found_union']}" if len(eff) else "") + f" ({secs:.0f}s)", flush=True)
         pd.DataFrame(rows).to_csv(a.out, index=False)
 

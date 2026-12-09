@@ -556,12 +556,27 @@ def shootout_analyze(a):
       frontier = eligible methods not dominated in (mean planted found up, mean union down; strictly better in one)
       propagate = the frontier (an external reference on it propagates its family as a GEMSS implementation)"""
     pd.set_option("display.width", 250); pd.set_option("display.max_columns", 30)
-    pats = ["CC_*_mc_0.03.csv", "CE_*_ss_0.03_slab1.csv", "CL_*_l0141.4_l11.csv", "CW_*_ssl_l0141.4_l12.csv", "SH_*.csv"]
+    t, r = shootout_tables([(a.dir, pat) for pat in SHOOTOUT_PATS])
+    print(t.round(3).to_string(index=False))
+    print(r.round(2).sort_values(["task", "eligible", "found"], ascending=[True, False, False]).to_string(index=False))
+    for task, g in r.groupby("task"):
+        fr = g[g.frontier].sort_values("union")
+        print(f"\n  -> {task}: propagate " + ("; ".join(f"{x.method} (planted {x.found:.2f}, union {x.union:.1f})"
+                                                       for _, x in fr.iterrows()) or "nothing eligible"))
+
+
+SHOOTOUT_PATS = ["CC_*_mc_0.03.csv", "CE_*_ss_0.03_slab1.csv", "CL_*_l0141.4_l11.csv", "CW_*_ssl_l0141.4_l12.csv",
+                 "SH_*.csv"]
+
+
+def shootout_tables(sources):
+    """The sec. 50.53 table (t: per task, method, dataset, labels) and scorecard with frontier (r), from the csv files
+    matching each (folder, pattern) in sources. Split out of shootout_analyze for sec. 50.68 (same computations)."""
     parts = []
-    for pat in pats:
-        for f in glob.glob(os.path.join(a.dir, pat)):
+    for folder, pat in sources:
+        for f in sorted(glob.glob(os.path.join(folder, pat))):
             if os.path.getsize(f) > 0:
-                x = pd.read_csv(f); x["_file"] = os.path.basename(f); parts.append(x)
+                x = pd.read_csv(f); x["_file"] = os.path.abspath(f); parts.append(x)
     d = pd.concat(parts, ignore_index=True)
     for c in ("ssl_lam0", "ssl_lam1", "mom_tau", "init_sd", "var_slab", "union_direct", "padding_share", "max_abs_mu"):
         if c not in d:
@@ -571,7 +586,7 @@ def shootout_analyze(a):
     d["var_slab"] = d["var_slab"].fillna(SLAB)
     miss = d.union_direct.isna()
     if miss.any():
-        d.loc[miss, "union_direct"] = union_stats(d[miss], a.dir)
+        d.loc[miss, "union_direct"] = union_stats(d[miss], "")   # _file holds absolute paths
     d["padding_share"] = d["padding_share"].fillna(
         d["counts"].map(lambda c: float(np.median(np.clip(D - np.array(str(c).split(";"), int), 0, D) / D))))
     d["max_coef"] = d["max_abs_mu"].fillna(d["top_abs_mu"])
@@ -582,7 +597,6 @@ def shootout_analyze(a):
         R2_padding=("padding_share", "median"), R3_max=("max_coef", "median"), union=("union_direct", "mean"),
         found=("planted_found_union", "mean"), p=("p", "first"), secs=("fit_seconds", "median")).reset_index()
     t["chance"] = np.where(t.labels != "real", 5 * t.union / t.p, np.nan)
-    print(t.round(3).to_string(index=False))
     res = []
     for (task, m), g in t.groupby(["task", "method"]):
         lab_q = "semireg" if task == "regression" else "real"
@@ -601,22 +615,66 @@ def shootout_analyze(a):
         for i, x in g.iterrows():
             dom = ((g.found >= x.found) & (g.union <= x.union) & ((g.found > x.found) | (g.union < x.union))).any()
             r.loc[i, "frontier"] = not dom
+    return t, r
+
+
+PM_REF = dict(classification=("shipped 0.03", "semi"), regression=("adopted regression default", "semireg"))
+
+
+def pm_analyze(a):
+    """Sec. 50.68 readings (fixed before the run; COMPARISON_PLAN sec. 50.68). GEMSS-pm entries (PM_*.csv in --dir) added to
+    the sec. 50.53 shootout (files in --ref-dir), per task:
+      eligible = the sec. 50.53 rule (shootout_tables)
+      Q        = planted found >= the reference's - 0.5 on each dataset (classification: shipped prior 0.03; regression:
+                 the adopted regression default)
+      PASS     in a task if some tau (K 12; regression sigma = 1) is eligible and meets Q
+      placement: the frontier recomputed with the GEMSS-pm entries; (found, union) against every entry.
+    Descriptive: K 1, oracle sigma (regression), and the readout restricted to components with weight >= 0.01."""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40)
+    t, r = shootout_tables([(a.ref_dir, pat) for pat in SHOOTOUT_PATS] + [(a.dir, "PM_*.csv")])
+    print(t.round(3).to_string(index=False))
+    print()
     print(r.round(2).sort_values(["task", "eligible", "found"], ascending=[True, False, False]).to_string(index=False))
+    verdict = {}
     for task, g in r.groupby("task"):
+        ref_m, lab_s = PM_REF[task]
+        ref = t[(t.task == task) & (t.method == ref_m) & (t.labels == lab_s)].set_index("dataset").found
+        print(f"\n== {task}: Q reference {ref_m}: " + ", ".join(f"{k} {v:.2f}" for k, v in ref.items()))
+        ok_any = False
+        for _, x in g[g.method.str.startswith("gemsspm")].iterrows():
+            tt = t[(t.task == task) & (t.method == x.method) & (t.labels == lab_s)].set_index("dataset").found
+            q = bool(len(tt) == 2 and all(tt[ds_] >= ref[ds_] - 0.5 for ds_ in ref.index))
+            primary = "_K12_" in x.method and "oracle" not in x.method
+            ok_any |= primary and x.eligible and q
+            print(f"  {x.method:28s} {'primary' if primary else 'descriptive':11s} eligible {str(x.eligible):5s} "
+                  f"(R1 {x.R1}, R2 {x.R2}, R3 {x.R3}, sparse {x.sparse}) Q {str(q):5s} found {x.found:.2f} union "
+                  f"{x.union:.1f} frontier {x.frontier}")
+        verdict[task] = ok_any
         fr = g[g.frontier].sort_values("union")
-        print(f"\n  -> {task}: propagate " + ("; ".join(f"{x.method} (planted {x.found:.2f}, union {x.union:.1f})"
-                                                       for _, x in fr.iterrows()) or "nothing eligible"))
+        print(f"  frontier: " + "; ".join(f"{x.method} ({x.found:.2f}, {x.union:.1f})" for _, x in fr.iterrows()))
+    print("\nSUMMARY " + ", ".join(f"{k} {'PASS' if v else 'FAIL'}" for k, v in verdict.items()))
+    # descriptive: the readout restricted to components with weight >= 0.01, and the weights themselves
+    d = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(a.dir, "PM_*.csv"))) if os.path.getsize(f) > 0],
+                  ignore_index=True)
+    if "union_w01" in d:
+        print("\nweight >= 0.01 readout (descriptive):")
+        print(d.groupby(["prior", "dataset", "labels"]).agg(
+            fits=("seed", "size"), n_comp_w01=("n_comp_w01", "mean"), share2_w01=("share2_w01", "mean"),
+            union=("union_direct", "mean"), union_w01=("union_w01", "mean"), found=("planted_found_union", "mean"),
+            found_w01=("found_w01", "mean"), omega=("omega_mean", "mean"), max_alpha_mu=("max_alpha_mu", "median"),
+            secs=("fit_seconds", "median")).round(3).to_string())
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze",
-                                     "ssl-analyze", "sweep-analyze", "shootout-analyze"])
+                                     "ssl-analyze", "sweep-analyze", "shootout-analyze", "pm-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
     ap.add_argument("--out")
     ap.add_argument("--dir")
+    ap.add_argument("--ref-dir", dest="ref_dir", help="sec. 50.68: the sec. 50.53 shootout files")
     ap.add_argument("--prior", choices=["mc", "exact", "ss", "ssl", "mom", "adopted"], default="mc",
                     help="sec. 50.43; ssl: sec. 50.48; mom, adopted (regression default): sec. 50.53")
     ap.add_argument("--mom-tau", dest="mom_tau", type=float, default=1.0, help="sec. 50.53: MOM slab scale")
@@ -634,7 +692,7 @@ def main():
     a = ap.parse_args()
     {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
      "supports-analyze": supports_analyze, "slab-analyze": slab_analyze, "ssl-analyze": ssl_analyze,
-     "sweep-analyze": sweep_analyze, "shootout-analyze": shootout_analyze}[a.mode](a)
+     "sweep-analyze": sweep_analyze, "shootout-analyze": shootout_analyze, "pm-analyze": pm_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":
