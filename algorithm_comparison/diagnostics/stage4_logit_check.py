@@ -24,9 +24,12 @@ import stage4_refs as rf                                   # noqa: E402
 PRIOR = ("betabin", 1.0, 1.0)
 
 
+ENGINE = "auto"
+
+
 def fit(X, y, K, seed, xi_frozen=None, n_iter=300):
     m = em.ExplicitMixture(X, y, K=K, tau=1.0, omega=None, a0=1.0, b0=1.0, seed=seed, lik="logistic",
-                           xi_frozen=xi_frozen)
+                           xi_frozen=xi_frozen, engine=ENGINE)
     if K > 1:
         m.init_screened(sweeps=30)
     m.meanfield_multistart(0)
@@ -53,8 +56,11 @@ def main():
     ap.add_argument("--strength", type=float, required=True)
     ap.add_argument("--reps", type=int, nargs="+", default=list(range(50)))
     ap.add_argument("--amvi", default=os.path.expanduser("~/Github/Kat-er-ina/adaptive-mixture-spike-slab"))
+    ap.add_argument("--engine", default="auto", choices=["auto", "numba", "python"])
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    global ENGINE
+    ENGINE = a.engine
     sys.path.insert(0, os.path.join(a.amvi, "src"))
     from amvi.data import make_one_triplet, make_two_triplets
     cfgs = json.load(open(os.path.join(a.amvi, "results", "datasets.json")))

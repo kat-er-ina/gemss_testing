@@ -41,12 +41,129 @@ def _softmax(a, axis):
     return e / e.sum(axis=axis, keepdims=True)
 
 
+# ---------------------------------------------------------------------------- compiled engine (plan sec. 50.66)
+# The same arithmetic as the Python reference path (ExplicitMixture(engine="python")), compiled with numba when it is
+# importable (it is in the locked environment as a transitive dependency); otherwise the Python path is used.
+try:
+    import numba as _nb
+    HAVE_NUMBA = True
+except Exception:                                            # noqa: BLE001
+    HAVE_NUMBA = False
+
+if HAVE_NUMBA:
+    @_nb.njit(cache=True, parallel=True)
+    def _tot_nb(g, beta, la, l1a, mu, v, logv, lw):
+        """log pi_h q_h(z_s) for every draw s and component h: (S, K)."""
+        S, p = beta.shape; K = la.shape[0]
+        tot = np.empty((S, K))
+        for s in _nb.prange(S):
+            for hh in range(K):
+                acc = 0.0
+                for j in range(p):
+                    if g[s, j]:
+                        dd = beta[s, j] - mu[hh, j]
+                        acc += la[hh, j] - 0.5 * (LOG2PI + logv[hh, j] + dd * dd / v[hh, j])
+                    else:
+                        acc += l1a[hh, j]
+                tot[s, hh] = acc + lw[hh]
+        return tot
+
+    @_nb.njit(cache=True, parallel=True)
+    def _overlap_nb(g, beta, la, l1a, mu, v, logv, lw, k):
+        S, p = beta.shape; K = la.shape[0]
+        tot = _tot_nb(g, beta, la, l1a, mu, v, logv, lw)
+        lr = 0.0
+        for s in range(S):
+            m = tot[s, 0]
+            for hh in range(1, K):
+                m = max(m, tot[s, hh])
+            z = 0.0
+            for hh in range(K):
+                z += np.exp(tot[s, hh] - m)
+            lr += tot[s, k] - (m + np.log(z))
+        D_k = lr / S - lw[k]
+        Phi0 = np.empty(p); EP1 = np.empty(p); EP1d = np.empty(p); EP1dd = np.empty(p)
+        for j in _nb.prange(p):
+            L0 = np.empty(K); L1 = np.empty(K); sh = np.empty(K)
+            a0 = 0.0; a1 = 0.0; a2 = 0.0; a3 = 0.0
+            for s in range(S):
+                b = beta[s, j]
+                for hh in range(K):
+                    dd = b - mu[hh, j]
+                    act = la[hh, j] - 0.5 * (LOG2PI + logv[hh, j] + dd * dd / v[hh, j])
+                    el = act if g[s, j] else l1a[hh, j]
+                    base = tot[s, hh] - el
+                    L0[hh] = base + l1a[hh, j]; L1[hh] = base + act
+                    sh[hh] = -dd / v[hh, j]
+                m0 = L0[0]; m1 = L1[0]
+                for hh in range(1, K):
+                    m0 = max(m0, L0[hh]); m1 = max(m1, L1[hh])
+                z0 = 0.0; z1 = 0.0
+                for hh in range(K):
+                    z0 += np.exp(L0[hh] - m0); z1 += np.exp(L1[hh] - m1)
+                lse0 = m0 + np.log(z0); lse1 = m1 + np.log(z1)
+                a0 += lse0 - L0[k]
+                a1 += lse1 - L1[k]
+                gbar = 0.0; hs = 0.0
+                for hh in range(K):
+                    r = np.exp(L1[hh] - lse1)
+                    gbar += r * sh[hh]; hs += r * (-1.0 / v[hh, j] + sh[hh] * sh[hh])
+                a2 += gbar - sh[k]
+                a3 += hs - gbar * gbar + 1.0 / v[k, j]
+            Phi0[j] = a0 / S; EP1[j] = a1 / S; EP1d[j] = a2 / S; EP1dd[j] = a3 / S
+        return Phi0, EP1, EP1d, EP1dd, D_k
+
+    @_nb.njit(cache=True)
+    def _sweep_nb(XF, W, t, h, a_k, mu_k, v_k, c1, c2, shift, lw_, tau2, rho, order, force):
+        """One damped sequential CAVI sweep (in place), the Python loop of update_component compiled."""
+        n, p = XF.shape
+        m0 = a_k * mu_k
+        Xm = np.zeros(n)
+        for j in range(p):
+            if m0[j] != 0.0:
+                for i in range(n):
+                    Xm[i] += XF[i, j] * m0[j]
+        for jj in range(order.shape[0]):
+            j = order[jj]
+            mj = a_k[j] * mu_k[j]
+            bj = 0.0
+            for i in range(n):
+                bj += XF[i, j] * (W[i] * (t[i] - Xm[i]))
+            bj += h[j] * mj - c1[j]
+            P = h[j] + 1.0 / tau2 + 2 * c2[j]
+            Pm = 0.1 * (h[j] + 1.0 / tau2)
+            if P < Pm:
+                P = Pm
+            v_new = 1.0 / P; mu_new = bj / P
+            lg_new = lw_ + 0.5 * np.log(v_new / tau2) + mu_new * mu_new / (2 * v_new) - shift[j]
+            if j == force:
+                lg_new = 30.0
+            ac = min(max(a_k[j], CLIP), 1 - CLIP)
+            o0 = np.log(ac / (1 - ac)) - 0.5 * np.log(v_k[j]) - mu_k[j] ** 2 / (2 * v_k[j])
+            o1 = mu_k[j] / v_k[j]; o2 = -0.5 / v_k[j]
+            n0 = lg_new - 0.5 * np.log(v_new) - mu_new ** 2 / (2 * v_new)
+            n1 = mu_new / v_new; n2 = -0.5 / v_new
+            l0 = (1 - rho) * o0 + rho * n0; l1 = (1 - rho) * o1 + rho * n1; l2 = (1 - rho) * o2 + rho * n2
+            vj = -0.5 / l2; mjn = l1 * vj
+            lg = l0 + 0.5 * np.log(vj) + mjn * mjn / (2 * vj)
+            lg = min(max(lg, -30.0), 30.0)
+            aj = 1.0 / (1.0 + np.exp(-lg))
+            d = aj * mjn - mj
+            for i in range(n):
+                Xm[i] += XF[i, j] * d
+            a_k[j] = aj; mu_k[j] = mjn; v_k[j] = vj
+
+
 class ExplicitMixture:
     """State: alpha, mu, v (K, p); log weights lw (K,); q(omega) Beta(a, b) if learned."""
 
     def __init__(self, X, y, K, sigma=1.0, tau=1.0, omega=None, a0=1.0, b0=1.0, seed=0, lik="gaussian",
-                 xi_frozen=None):
+                 xi_frozen=None, engine="auto"):
         self.X = np.asarray(X, float); self.y = np.asarray(y, float)
+        self.engine = ("numba" if HAVE_NUMBA else "python") if engine == "auto" else engine
+        if self.engine == "numba":
+            assert HAVE_NUMBA, "numba not importable"
+            self.XF = np.asfortranarray(self.X)
         self.n, self.p = self.X.shape
         self.K, self.sigma, self.tau2 = K, float(sigma), float(tau) ** 2
         self.omega = omega                      # None -> learned q(omega)
@@ -165,9 +282,15 @@ class ExplicitMixture:
         beta = self.mu[k] + np.sqrt(self.v[k]) * self.rng.standard_normal((S, self.p))
         return g, beta
 
+    def _nb_args(self):
+        a = np.clip(self.alpha, CLIP, 1 - CLIP)
+        return np.log(a), np.log1p(-a), self.mu, self.v, np.log(self.v), self.lw
+
     def overlap_terms(self, k, S):
         """Phi0 (p,), E Phi1, E Phi1', E Phi1'' (p,) for component k, and D_k = KL(q_k || q) at the full draws."""
         g, beta = self.sample(k, S)
+        if self.engine == "numba":
+            return _overlap_nb(g, beta, *self._nb_args(), k)
         act, ina = self._coord_logdens(beta)
         elem = np.where(g[:, None, :], act, ina[None])                       # (S, K, p)
         tot = elem.sum(2) + self.lw[None]                                      # log pi_h q_h(z), (S, K)
@@ -200,6 +323,14 @@ class ExplicitMixture:
             c1 = c2 = shift = np.zeros(p); D_k = 0.0
         el, el1 = self.elog()
         lw_ = el - el1
+        if self.engine == "numba":
+            od = np.arange(p) if order is None else np.asarray(order, np.int64)
+            _sweep_nb(self.XF, self.W[k], self.t[k], self.h[k], a_k, mu_k, v_k, np.asarray(c1, float),
+                      np.asarray(c2, float), np.asarray(shift, float), float(lw_), self.tau2, float(rho), od,
+                      -1 if force is None else int(force))
+            self.alpha[k], self.mu[k], self.v[k] = a_k, mu_k, v_k
+            self.update_xi(k)
+            return D_k
         Xm = self.X @ (a_k * mu_k)
         Wk, tk, hk = self.W[k], self.t[k], self.h[k]
         order = range(p) if order is None else order
@@ -294,10 +425,20 @@ class ExplicitMixture:
         for k in range(self.K):
             if pi[k] < 1e-12:
                 continue
-            g, beta = self.sample(k, N)
-            act, ina = self._coord_logdens(beta)
-            tot = np.where(g[:, None, :], act, ina[None]).sum(2) + self.lw[None]
-            val = tot[:, k] - self.lw[k] - _lse(tot, 1)
+            if self.engine == "numba":
+                # batches bound the memory at large p; one batch (the Python path's draws) when N p is small
+                B = N if N * self.p <= 2e7 else max(1, int(2e7 // self.p))
+                vals = []
+                for b0 in range(0, N, B):
+                    g, beta = self.sample(k, min(B, N - b0))
+                    tot = _tot_nb(g, beta, *self._nb_args())
+                    vals.append(tot[:, k] - self.lw[k] - _lse(tot, 1))
+                val = np.concatenate(vals)
+            else:
+                g, beta = self.sample(k, N)
+                act, ina = self._coord_logdens(beta)
+                tot = np.where(g[:, None, :], act, ina[None]).sum(2) + self.lw[None]
+                val = tot[:, k] - self.lw[k] - _lse(tot, 1)
             J += pi[k] * val.mean(); var += pi[k] ** 2 * val.var() / N
         return J, np.sqrt(var)
 

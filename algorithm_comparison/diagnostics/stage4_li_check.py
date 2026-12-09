@@ -42,6 +42,7 @@ def main():
     ap.add_argument("--S", type=int, default=256)
     ap.add_argument("--start", default="screened", choices=["screened", "ms"],
                     help="ms: component 1 from the best of 10 uncoupled single fits (sec. 50.62), others screened")
+    ap.add_argument("--engine", default="auto", choices=["auto", "numba", "python"])
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     sys.path.insert(0, os.path.join(a.amvi, "src"))
@@ -78,7 +79,7 @@ def main():
             for tag, K in (("mf", 1), ("mix", a.K)):
                 t0 = time.perf_counter()
                 m = em.ExplicitMixture(X, y, K=K, sigma=c["sigma"], tau=c["tau"], omega=c["omega"],
-                                       seed=c["numerical_seed"])
+                                       seed=c["numerical_seed"], engine=a.engine)
                 m.init_screened(sweeps=30)
                 if a.start == "ms":
                     out[f"our_{tag}_start_L"] = m.meanfield_multistart(0)
