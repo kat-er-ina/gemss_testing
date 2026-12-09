@@ -12,6 +12,11 @@ Lik.     Gaussian with fixed sigma: ell(beta) = ||y - X beta||^2 / (2 sigma^2) (
          - 1/(16 lam), lam = tanh(xi/2) / (4 xi); xi_ki^2 = E_{q_k} (x_i' beta)^2 after every sweep of component k
          (exact CAVI step), or one common xi frozen (xi_frozen; sec. 50.64 part A).
          Both are written as a per-component quadratic likelihood 0.5 sum_i W_ki (t_ki - x_i' beta)^2 + cst_k.
+         Gaussian with learned noise (learn_noise=True; sec. 50.70): precision s = sigma^-2 ~ Gamma(c0, d0) with one
+         shared mean-field factor q(s) = Gamma(nc, nd), outside the mixture like q(omega); the prior on beta does not
+         involve sigma (tau absolute: no conjugate coupling, cf. sec. 50.27). Then W_ki = E s, cst_k = -(n/2) E log s,
+         and the CAVI step is nc = c0 + n/2, nd = d0 + 0.5 sum_k pi_k E_{q_k} ||y - X beta||^2 (exact, since J does not
+         involve s); the objective gains KL(q(s) || Gamma(c0, d0)).
 Objective (minimised)   L(Q) = sum_k pi_k L_k - J,   J = sum_k pi_k E_{q_k} log(q_k / q)   (Li et al. Prop. 1)
          [+ KL(q(omega) || Beta(a0, b0)) when omega is learned].
 Update   d(-J)/d(theta_k) = pi_k d/d(theta_k) E_{q_k}[phi_k] with phi_k = -log r_k, r_k = pi_k q_k / q held fixed
@@ -25,7 +30,7 @@ Update   d(-J)/d(theta_k) = pi_k d/d(theta_k) E_{q_k}[phi_k] with phi_k = -log r
 from __future__ import annotations
 
 import numpy as np
-from scipy.special import digamma, betaln, expit, logit as _logit
+from scipy.special import digamma, betaln, gammaln, expit, logit as _logit
 
 LOG2PI = np.log(2 * np.pi)
 CLIP = 1e-10
@@ -158,7 +163,7 @@ class ExplicitMixture:
     """State: alpha, mu, v (K, p); log weights lw (K,); q(omega) Beta(a, b) if learned."""
 
     def __init__(self, X, y, K, sigma=1.0, tau=1.0, omega=None, a0=1.0, b0=1.0, seed=0, lik="gaussian",
-                 xi_frozen=None, engine="auto"):
+                 xi_frozen=None, engine="auto", learn_noise=False, c0=1e-3, d0=1e-3):
         self.X = np.asarray(X, float); self.y = np.asarray(y, float)
         self.engine = ("numba" if HAVE_NUMBA else "python") if engine == "auto" else engine
         if self.engine == "numba":
@@ -185,6 +190,14 @@ class ExplicitMixture:
             for k in range(K):
                 self._set_quad(k)
         self.h = self.W @ self.X ** 2
+        self.learn_noise = bool(learn_noise)
+        if self.learn_noise:                         # sec. 50.70: start at E s = 1 / sigma^2 (sigma = 1: sd(y))
+            assert lik == "gaussian", "learn_noise: Gaussian likelihood only"
+            self.c0, self.d0 = float(c0), float(d0)
+            self.x2 = (self.X ** 2).sum(0)
+            nc = self.c0 + n / 2.0
+            self._noise0 = (nc, nc * self.sigma ** 2)
+            self._set_noise(*self._noise0)
 
     # ---------------------------------------------------------------- logistic bound
     @staticmethod
@@ -209,6 +222,34 @@ class ExplicitMixture:
         self.xi[k] = np.sqrt((self.X @ m) ** 2 + self.X ** 2 @ d)
         self._set_quad(k)
 
+    # ---------------------------------------------------------------- noise precision (sec. 50.70)
+    def _set_noise(self, nc, nd):
+        self.nc, self.nd = float(nc), float(nd)
+        self.W[:] = self.nc / self.nd
+        self.h = self.W @ self.X ** 2
+        self.cst[:] = -0.5 * self.n * (digamma(self.nc) - np.log(self.nd))
+
+    def sigma_hat(self):
+        """1 / sqrt(E s) with learned noise, else the fixed sigma."""
+        return float(np.sqrt(self.nd / self.nc)) if self.learn_noise else self.sigma
+
+    def kl_noise(self):
+        if not self.learn_noise:
+            return 0.0
+        a, b, a0, b0 = self.nc, self.nd, self.c0, self.d0
+        return float((a - a0) * digamma(a) - gammaln(a) + gammaln(a0) + a0 * (np.log(b) - np.log(b0))
+                     + a * (b0 - b) / b)
+
+    def update_noise(self, only=None):
+        """CAVI step for q(s): the mixture's expected residual sum of squares (or component `only`'s, in a single fit)."""
+        if not self.learn_noise:
+            return
+        m = self.alpha * self.mu
+        d = self.alpha * (self.v + self.mu ** 2) - m ** 2
+        rss = ((self.y[None] - m @ self.X.T) ** 2).sum(1) + d @ self.x2                 # (K,)
+        e = float(rss[only]) if only is not None else float(np.exp(self.lw) @ rss)
+        self._set_noise(self.c0 + self.n / 2.0, self.d0 + 0.5 * e)
+
     # ---------------------------------------------------------------- prior terms
     def elog(self):
         if self.omega is not None:
@@ -223,10 +264,13 @@ class ExplicitMixture:
         dab = digamma(a + b)
         return (betaln(a0, b0) - betaln(a, b) + (a - a0) * (digamma(a) - dab) + (b - b0) * (digamma(b) - dab))
 
-    def update_omega(self):
+    def update_omega(self, only=None):
         if self.omega is None:
-            pi = np.exp(self.lw)
-            s = float((pi[:, None] * self.alpha).sum())
+            if only is not None:                       # a single fit of component `only` (sec. 50.70)
+                s = float(self.alpha[only].sum())
+            else:
+                pi = np.exp(self.lw)
+                s = float((pi[:, None] * self.alpha).sum())
             self.a, self.b = self.a0 + s, self.b0 + self.p - s
 
     # ---------------------------------------------------------------- component objectives
@@ -389,18 +433,36 @@ class ExplicitMixture:
             order = np.arange(self.p) if s < 2 else self.rng.permutation(self.p)
             if self.lik == "logistic" and self.xi_frozen is None:
                 self.xi[k] = 1.0; self._set_quad(k)
+            if self.learn_noise:
+                # sec. 50.70: with learned noise the single fit is the full single-component CAVI (beta, q(omega),
+                # q(s)). With q(omega) frozen at its prior mean 1/2, as in the fixed-noise starts, a large sigma sends
+                # thousands of coordinates back to half-included at prior variance, whose variance inflates sigma
+                # further (check N4, first run: sigma_hat 38 at p 5000).
+                self._set_noise(*self._noise0)
+                self.a, self.b = self.a0, self.b0
             vj = 1.0 / (self.h[k] + 1.0 / self.tau2)
             self.alpha[k] = a0; self.v[k] = vj
             self.mu[k] = 0.0 if s % 2 == 0 else vj * (self.X.T @ (self.W[k] * self.t[k]))
             for _ in range(max_sweeps):
                 A0, M0 = self.alpha[k].copy(), self.alpha[k] * self.mu[k]
+                N0 = (self.nd / self.nc, self.a / (self.a + self.b)) if self.learn_noise else (0.0, 0.0)
                 self.update_component(k, 0, 1.0, order=order, coupled=False)
-                if max(np.max(np.abs(self.alpha[k] - A0)), np.max(np.abs(self.alpha[k] * self.mu[k] - M0))) < tol:
+                if self.learn_noise:
+                    self.update_omega(only=k)
+                    self.update_noise(only=k)
+                dn = (max(abs(self.nd / self.nc - N0[0]), abs(self.a / (self.a + self.b) - N0[1]))
+                      if self.learn_noise else 0.0)
+                if max(np.max(np.abs(self.alpha[k] - A0)), np.max(np.abs(self.alpha[k] * self.mu[k] - M0)), dn) < tol:
                     break
-            L = float(self.comp_L()[k])
+            L = float(self.comp_L()[k]) + self.kl_noise()
+            if self.learn_noise:
+                L += self.kl_omega()
             if best is None or L < best[0]:
-                best = (L, self.alpha[k].copy(), self.mu[k].copy(), self.v[k].copy())
+                best = (L, self.alpha[k].copy(), self.mu[k].copy(), self.v[k].copy(),
+                        (self.nc, self.nd, self.a, self.b) if self.learn_noise else None)
         self.alpha[k], self.mu[k], self.v[k] = best[1], best[2], best[3]
+        if self.learn_noise:
+            self._set_noise(*best[4][:2]); self.a, self.b = best[4][2], best[4][3]
         self.update_xi(k)
         return best[0]
 
@@ -414,6 +476,7 @@ class ExplicitMixture:
             if self.K > 1 and coupled:
                 self.update_weights(D, rho_w0 / (1 + t / decay))
             self.update_omega()
+            self.update_noise()
             if t % 25 == 0 or t == n_iter - 1:
                 trace.append((t, self.objective(S=1024)[0]))
         return trace
@@ -446,7 +509,7 @@ class ExplicitMixture:
         """L(Q) (minimised) and its Monte Carlo s.e."""
         pi = np.exp(self.lw)
         J, se = self.J_estimate(S) if self.K > 1 else (0.0, 0.0)
-        return float(pi @ self.comp_L() - J + self.kl_omega()), se
+        return float(pi @ self.comp_L() - J + self.kl_omega() + self.kl_noise()), se
 
     def pip(self):
         return np.exp(self.lw) @ self.alpha

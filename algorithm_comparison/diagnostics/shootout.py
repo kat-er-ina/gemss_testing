@@ -22,6 +22,9 @@ Methods
             from meanfield_multistart (sec. 50.63); fit 300 iterations, S 256. Solution k = {j : alpha_kj >= 0.5}, all K
             components; max |coef| = max |mu_kj| over selected (k, j) (stricter than amvi's |alpha mu|). Descriptive:
             the readout over components with weight >= 0.01 (n_comp_w01, share2_w01, union_w01, found_w01).
+            Sec. 50.70: --pm-sigma learn (shared mean-field q(sigma^-2), explicit_mix learn_noise=True, start sigma 1)
+            or lasso (sigma fixed at the CV-lasso estimate RSS / (n - df), LassoCV 5 folds, random_state seed, as
+            sec. 50.10); sigma_hat and the true sigma (1 / sd of the raw semireg y) recorded.
 Data: core_padding's labels (real / semi / semireg) on the standardised X of diabetes or preterm.
 Rows: the battery columns of core_padding count (per-solution counts, union, planted found with near-duplicates
 |r| >= 0.9, max |coef|, padding 0 by construction).
@@ -150,9 +153,14 @@ def fit_l0(X, y, task, seed, a):
 def fit_gemsspm(X, y, task, seed, a):
     sys.path.insert(0, os.path.join(ROOT, "src", "wrappers"))
     import explicit_mix as em
-    sigma = 1.0 if a.pm_sigma == "parity" else math.sqrt(1.0 / 5.0)
+    sigma = {"parity": 1.0, "oracle": math.sqrt(1.0 / 5.0), "learn": 1.0}.get(a.pm_sigma)
+    if a.pm_sigma == "lasso":
+        from sklearn.linear_model import LassoCV
+        las = LassoCV(cv=5, random_state=seed, max_iter=20000).fit(X, y)
+        sigma = math.sqrt(float(((y - las.predict(X)) ** 2).sum()) / max(len(y) - int((las.coef_ != 0).sum()), 1))
     m = em.ExplicitMixture(X, y, K=a.pm_K, sigma=sigma, tau=a.pm_tau, omega=None, a0=1.0, b0=1.0, seed=seed,
-                           lik="logistic" if task == "classification" else "gaussian")
+                           lik="logistic" if task == "classification" else "gaussian",
+                           learn_noise=task == "regression" and a.pm_sigma == "learn")
     if a.pm_K > 1:
         m.init_screened(sweeps=30)
     m.meanfield_multistart(0)
@@ -167,6 +175,7 @@ def fit_gemsspm(X, y, task, seed, a):
                 extra=dict(components=m.K, weights=";".join(f"{v:.4g}" for v in w), pm_tau=a.pm_tau,
                            pm_sigma=a.pm_sigma if task == "regression" else "", omega_mean=m.a / (m.a + m.b),
                            max_alpha_mu=float(np.abs(m.alpha * m.mu).max()), n_comp_w01=len(keep),
+                           sigma_hat=m.sigma_hat() if task == "regression" else np.nan,
                            share2_w01=float(np.mean([len(sets[k]) >= 2 for k in keep])) if keep else 0.0))
 
 
@@ -185,8 +194,8 @@ def main():
     ap.add_argument("--rscript", default="Rscript")
     ap.add_argument("--pm-K", dest="pm_K", type=int, default=12, help="sec. 50.68: GEMSS-pm components")
     ap.add_argument("--pm-tau", dest="pm_tau", type=float, default=1.0, help="sec. 50.68: GEMSS-pm slab s.d.")
-    ap.add_argument("--pm-sigma", dest="pm_sigma", choices=["parity", "oracle"], default="parity",
-                    help="sec. 50.68: GEMSS-pm noise s.d. in regression (1 or sqrt(1/5))")
+    ap.add_argument("--pm-sigma", dest="pm_sigma", choices=["parity", "oracle", "learn", "lasso"], default="parity",
+                    help="sec. 50.68: GEMSS-pm noise s.d. in regression (1 or sqrt(1/5)); sec. 50.70: learn, lasso")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     from d_select import real_data
@@ -211,7 +220,10 @@ def main():
         hit = lambda S: int(sum(any(abs(R[e, j]) >= 0.9 for j in S) for e in eff)) if len(eff) else np.nan
         prior = a.method + (f"_{a.amvi_sigma}" if a.method == "amvi" else "")
         if a.method == "gemsspm":
-            prior = f"gemsspm_K{a.pm_K}_tau{a.pm_tau:g}" + ("_oracle" if task == "regression" and a.pm_sigma == "oracle" else "")
+            prior = f"gemsspm_K{a.pm_K}_tau{a.pm_tau:g}" + (f"_{a.pm_sigma}" if task == "regression" and a.pm_sigma != "parity" else "")
+            if task == "regression":                    # sec. 50.70: the true noise s.d. on the standardised y
+                y_raw = X[:, eff] @ b + np.random.default_rng((cp.XCODE[a.dataset], 50053, seed)).normal(0.0, 1.0, n)
+                r["extra"]["sigma_true"] = 1.0 / float(y_raw.std())
             sw = r.pop("sets_w01")
             uw = set().union(*sw) if sw else set()
             r["extra"].update(union_w01=len(uw), found_w01=hit(uw))
