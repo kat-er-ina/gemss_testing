@@ -647,7 +647,7 @@ def pm_analyze(a):
             primary = "_K12_" in x.method and "oracle" not in x.method
             ok_any |= primary and x.eligible and q
             print(f"  {x.method:28s} {'primary' if primary else 'descriptive':11s} eligible {str(x.eligible):5s} "
-                  f"(R1 {x.R1}, R2 {x.R2}, R3 {x.R3}, sparse {x.sparse}) Q {str(q):5s} found {x.found:.2f} union "
+                  f"(R1 {x.R1}, R2 {x.R2}, R3 {x.R3}, sparse {x["sparse"]}) Q {str(q):5s} found {x.found:.2f} union "
                   f"{x.union:.1f} frontier {x.frontier}")
         verdict[task] = ok_any
         fr = g[g.frontier].sort_values("union")
