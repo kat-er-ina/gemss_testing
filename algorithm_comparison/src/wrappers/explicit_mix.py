@@ -353,8 +353,9 @@ class ExplicitMixture:
         return phi0.mean(0), phi1.mean(0), d1.mean(0), d2.mean(0), D_k
 
     # ---------------------------------------------------------------- component update
-    def update_component(self, k, S, rho, order=None, force=None, coupled=True):
-        """One damped sequential CAVI sweep of component k with the overlap penalty (held fixed during the sweep)."""
+    def update_component(self, k, S, rho, order=None, force=None, coupled=True, tilt=None):
+        """One damped sequential CAVI sweep of component k with the overlap penalty (held fixed during the sweep).
+        tilt (uncoupled only; sec. 50.72): a vector added inside the braces of the mean update (Li et al. App. D)."""
         p = self.p
         mu_k, v_k, a_k = self.mu[k].copy(), self.v[k].copy(), self.alpha[k].copy()
         if coupled and self.K > 1:
@@ -365,6 +366,8 @@ class ExplicitMixture:
             shift = c0 - Phi0
         else:
             c1 = c2 = shift = np.zeros(p); D_k = 0.0
+            if tilt is not None:
+                c1 = -np.asarray(tilt, float)
         el, el1 = self.elog()
         lw_ = el - el1
         if self.engine == "numba":
@@ -466,20 +469,207 @@ class ExplicitMixture:
         self.update_xi(k)
         return best[0]
 
-    def fit(self, n_iter=300, S=256, rho0=0.5, decay=30.0, rho_w0=0.5, coupled=True):
+    def _joint_iter(self, rho, rho_w, S, coupled):
+        D = np.zeros(self.K)
+        for k in self.rng.permutation(self.K):
+            D[k] = self.update_component(k, S, rho, coupled=coupled)
+        if self.K > 1 and coupled:
+            self.update_weights(D, rho_w)
+        self.update_omega()
+        self.update_noise()
+
+    def fit(self, n_iter=300, S=256, rho0=0.5, decay=30.0, rho_w0=0.5, coupled=True, recycle=None):
+        """recycle (sec. 50.72): None (the unchanged method) or a dict with keys at (iterations), refine, M, N, dead,
+        max_attempts; see _recycle."""
         trace = []
+        self.recycle_log = []
         for t in range(n_iter):
-            rho = rho0 / (1 + t / decay)
-            D = np.zeros(self.K)
-            for k in self.rng.permutation(self.K):
-                D[k] = self.update_component(k, S, rho, coupled=coupled)
-            if self.K > 1 and coupled:
-                self.update_weights(D, rho_w0 / (1 + t / decay))
-            self.update_omega()
-            self.update_noise()
+            rho, rho_w = rho0 / (1 + t / decay), rho_w0 / (1 + t / decay)
+            if recycle is not None and coupled and self.K > 1 and t in recycle.get("at", (60, 120, 180)):
+                self._recycle(t, rho, rho_w, S, recycle)
+            self._joint_iter(rho, rho_w, S, coupled)
             if t % 25 == 0 or t == n_iter - 1:
                 trace.append((t, self.objective(S=1024)[0]))
         return trace
+
+    # ---------------------------------------------------------------- recycling and end-drop (plan sec. 50.72)
+    _STATE = ("alpha", "mu", "v", "lw", "W", "t", "h", "cst", "xi", "a", "b", "nc", "nd")
+
+    def get_state(self):
+        st = {}
+        for k in self._STATE:
+            if hasattr(self, k) and getattr(self, k) is not None:
+                x = getattr(self, k)
+                st[k] = x.copy() if isinstance(x, np.ndarray) else x
+        return st
+
+    def set_state(self, st):
+        for k, x in st.items():
+            setattr(self, k, x.copy() if isinstance(x, np.ndarray) else x)
+
+    def _draws(self, h, N, rng):
+        """N draws of component h from rng's next uniforms and normals (common draws: the same rng state gives the same
+        uniforms and normals for component h of any mixture with the same p)."""
+        U = rng.random((N, self.p)); Z = rng.standard_normal((N, self.p))
+        return U < self.alpha[h], self.mu[h] + np.sqrt(self.v[h]) * Z
+
+    def _tot(self, g, beta):
+        if self.engine == "numba":
+            return _tot_nb(g, beta, *self._nb_args())
+        act, ina = self._coord_logdens(beta)
+        return np.where(g[:, None, :], act, ina[None]).sum(2) + self.lw[None]
+
+    def _tot_draws(self, h, N, rng):
+        """log pi_h' q_h'(z) for N draws z ~ q_h: (N, K); blocks bound the memory at large p."""
+        B = N if N * self.p <= 2e7 else max(1, int(2e7 // self.p))
+        return np.concatenate([self._tot(*self._draws(h, min(B, N - b0), rng)) for b0 in range(0, N, B)])
+
+    def objective_crn(self, seed, N):
+        """L(Q) with J estimated on common draws: component h always uses the h-th block of rng(seed) (Li et al. App. D:
+        common points transformed under each compared distribution)."""
+        pi = np.exp(self.lw)
+        J = 0.0
+        if self.K > 1:
+            rng = np.random.default_rng(seed)
+            for h in range(self.K):
+                tot = self._tot_draws(h, N, rng)
+                J += pi[h] * float(np.mean(tot[:, h] - self.lw[h] - _lse(tot, 1)))
+        return float(pi @ self.comp_L() - J + self.kl_omega() + self.kl_noise())
+
+    def _refine(self, m, rho, rho_w, S):
+        for _ in range(m):
+            self._joint_iter(rho, rho_w, S, True)
+
+    def _propose(self, d, prop):
+        """Replace dead component d by one of Li et al.'s candidates (App. D): 'small' / 'large' split of the heaviest
+        other component k* (a = 0.5 / 1), or 'resid', the residual-guided product at weight 0.1."""
+        w = np.exp(self.lw)
+        others = np.flatnonzero(np.arange(self.K) != d)
+        ks = int(others[np.argmax(w[others])])                                  # ties: stored order
+        wo = w.copy(); wo[d] = 0.0; wo /= wo.sum()
+        if prop in ("small", "large"):
+            a = 0.5 if prop == "small" else 1.0
+            J = np.argsort(-self.alpha[ks], kind="stable")[:min(20, self.p)]   # ties: predictor index
+            XJ = self.X[:, J]
+            A = XJ.T @ (self.W[ks][:, None] * XJ) + np.eye(len(J)) / self.tau2
+            E = np.linalg.inv(A) - np.diag(self.v[ks, J])
+            ev, V = np.linalg.eigh(0.5 * (E + E.T))
+            dv = np.zeros(self.p)
+            dv[J] = a * np.sqrt(max(ev[-1], 0.05 * float(self.v[ks, J].mean()))) * V[:, -1]
+            al, mu, v = self.alpha[ks].copy(), self.mu[ks].copy(), self.v[ks].copy()
+            self.alpha[d], self.v[d], self.alpha[ks] = al, v, al.copy()
+            self.mu[ks], self.mu[d] = mu - dv, mu + dv
+            if self.lik == "logistic":
+                self.xi[d] = self.xi[ks].copy(); self._set_quad(d)
+                self.update_xi(ks); self.update_xi(d)
+            wo[d] = wo[ks] / 2.0; wo[ks] /= 2.0
+        else:
+            m_ = self.alpha[ks] * self.mu[ks]
+            c = self.X.T @ (self.W[ks] * (self.t[ks] - self.X @ m_))
+            score = (1.0 - self.alpha[ks]) * np.abs(c) / np.sqrt(np.maximum(self.h[ks], 1e-12))
+            j = int(np.argmax(score))                                          # ties: index
+            tilt = np.zeros(self.p)
+            tilt[j] = 2.0 * (1.0 if c[j] >= 0 else -1.0) * np.sqrt(self.h[ks][j] + 1.0 / self.tau2)
+            if self.lik == "logistic" and self.xi_frozen is None:
+                self.xi[d] = 1.0; self._set_quad(d)
+            vj = 1.0 / (self.h[d] + 1.0 / self.tau2)
+            self.alpha[d] = (self.a / (self.a + self.b)) if self.omega is None else self.omega
+            self.v[d] = vj; self.mu[d] = vj * (self.X.T @ (self.W[d] * self.t[d]))   # univariate ridge
+            for tl, nmax in ((tilt, 100), (None, 300)):
+                for _ in range(nmax):
+                    A0, M0 = self.alpha[d].copy(), self.alpha[d] * self.mu[d]
+                    self.update_component(d, 0, 1.0, coupled=False, tilt=tl)
+                    if max(np.max(np.abs(self.alpha[d] - A0)), np.max(np.abs(self.alpha[d] * self.mu[d] - M0))) < 1e-8:
+                        break
+            wo *= 0.9; wo[d] = 0.1
+        wo = np.maximum(wo, 1e-8)
+        self.lw = np.log(wo / wo.sum())
+
+    def _recycle(self, t, rho, rho_w, S, cfg):
+        """One recycling checkpoint (sec. 50.72): each component with weight < dead (lightest first, at most max_attempts
+        per component) gets one attempt: the incumbent is continued for `refine` joint iterations; Li et al.'s
+        candidates are built in order from the pre-continuation state, refined equally long, and the first that beats
+        the continued incumbent by eq. 8 (mean difference over M common-draw batches of N < -max(1e-4, 3 s.e.)) is
+        kept; otherwise the continued incumbent is kept."""
+        m, M, N = cfg.get("refine", 30), cfg.get("M", 3), cfg.get("N", 8192)
+        thr, cap = cfg.get("dead", 0.01), cfg.get("max_attempts", 3)
+        if not hasattr(self, "_attempts") or len(self._attempts) != self.K:
+            self._attempts = np.zeros(self.K, int)
+        for d in np.argsort(np.exp(self.lw), kind="stable"):
+            d = int(d)
+            if np.exp(self.lw[d]) >= thr or self._attempts[d] >= cap:
+                continue
+            self._attempts[d] += 1
+            S0 = self.get_state()
+            self._refine(m, rho, rho_w, S)
+            Sinc = self.get_state()
+            seeds = self.rng.integers(0, 2 ** 63 - 1, size=M)
+            Linc = np.array([self.objective_crn(int(sd), N) for sd in seeds])
+            kept = False
+            for prop in ("small", "large", "resid"):
+                self.set_state(S0)
+                self._propose(d, prop)
+                self._refine(m, rho, rho_w, S)
+                diff = np.array([self.objective_crn(int(sd), N) for sd in seeds]) - Linc
+                md, se = float(diff.mean()), float(diff.std(ddof=1) / np.sqrt(M))
+                ok = md < -max(1e-4, 3 * se)
+                self.recycle_log.append(dict(t=t, slot=d, proposal=prop, delta=md, se=se, accepted=bool(ok),
+                                             w_new=float(np.exp(self.lw[d]))))
+                if ok:
+                    kept = True
+                    break
+            if not kept:
+                self.set_state(Sinc)
+
+    def drop_deltas(self, M=4, N=16384, seed=None):
+        """For every component k: the objective of the mixture without k (other weights renormalised, nothing refit)
+        minus the current objective, per batch on common draws (draws of the remaining components are shared);
+        returns (mean, s.e.) over M batches (sec. 50.72 end-drop)."""
+        K = self.K
+        pi = np.exp(self.lw); Lc = self.comp_L(); Af = float(pi @ Lc)
+        rng = np.random.default_rng(self.rng.integers(0, 2 ** 63 - 1) if seed is None else seed)
+        out = np.zeros((M, K))
+        for r in range(M):
+            Jf = 0.0; Jr = np.zeros(K)
+            for h in range(K):
+                tot = self._tot_draws(h, N, rng)
+                lq = tot[:, h] - self.lw[h]
+                Jf += pi[h] * float(np.mean(lq - _lse(tot, 1)))
+                for k in range(K):
+                    if k != h:
+                        lred = _lse(np.delete(tot, k, axis=1), 1) - np.log1p(-pi[k])
+                        Jr[k] += pi[h] / (1.0 - pi[k]) * float(np.mean(lq - lred))
+            for k in range(K):
+                Ar = float(np.delete(pi, k) @ np.delete(Lc, k)) / (1.0 - pi[k])        # direct: no cancellation
+                out[r, k] = (Ar - Jr[k]) - (Af - Jf)
+        return out.mean(0), out.std(0, ddof=1) / np.sqrt(M)
+
+    def remove_component(self, k):
+        keep = np.arange(self.K) != k
+        for name in ("alpha", "mu", "v", "W", "t", "h", "cst"):
+            setattr(self, name, getattr(self, name)[keep].copy())
+        if self.xi is not None:
+            self.xi = self.xi[keep].copy()
+        lw = self.lw[keep]; self.lw = lw - _lse(lw, 0)
+        if hasattr(self, "_attempts") and len(self._attempts) == self.K:
+            self._attempts = self._attempts[keep]
+        self.K -= 1
+
+    def end_drop(self, M=4, N=16384, tol=1e-4):
+        """Remove the most removable component while the mixture without it is not worse by Li et al.'s margin
+        (mean difference <= max(tol, 3 s.e.)); after each removal q(omega) and q(s) take one update step."""
+        dropped = []
+        while self.K > 1:
+            md, se = self.drop_deltas(M, N)
+            ok = md <= np.maximum(tol, 3 * se)
+            if not ok.any():
+                break
+            k = int(np.flatnonzero(ok)[np.argmin(md[ok])])
+            dropped.append(dict(weight=float(np.exp(self.lw[k])), delta=float(md[k]), se=float(se[k]),
+                                support=tuple(np.flatnonzero(self.alpha[k] >= 0.5).tolist())))
+            self.remove_component(k)
+            self.update_omega(); self.update_noise()
+        return dropped
 
     # ---------------------------------------------------------------- evaluation
     def J_estimate(self, N=16384):

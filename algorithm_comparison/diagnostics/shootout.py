@@ -158,13 +158,36 @@ def fit_gemsspm(X, y, task, seed, a):
         from sklearn.linear_model import LassoCV
         las = LassoCV(cv=5, random_state=seed, max_iter=20000).fit(X, y)
         sigma = math.sqrt(float(((y - las.predict(X)) ** 2).sum()) / max(len(y) - int((las.coef_ != 0).sum()), 1))
-    m = em.ExplicitMixture(X, y, K=a.pm_K, sigma=sigma, tau=a.pm_tau, omega=None, a0=1.0, b0=1.0, seed=seed,
-                           lik="logistic" if task == "classification" else "gaussian",
-                           learn_noise=task == "regression" and a.pm_sigma == "learn")
-    if a.pm_K > 1:
-        m.init_screened(sweeps=30)
-    m.meanfield_multistart(0)
-    m.fit(n_iter=300 if a.pm_K > 1 else 200, S=256, coupled=a.pm_K > 1)
+    def one(recycle):
+        m = em.ExplicitMixture(X, y, K=a.pm_K, sigma=sigma, tau=a.pm_tau, omega=None, a0=1.0, b0=1.0, seed=seed,
+                               lik="logistic" if task == "classification" else "gaussian",
+                               learn_noise=task == "regression" and a.pm_sigma == "learn")
+        if a.pm_K > 1:
+            m.init_screened(sweeps=30)
+        m.meanfield_multistart(0)
+        m.fit(n_iter=300 if a.pm_K > 1 else 200, S=256, coupled=a.pm_K > 1, recycle=recycle)
+        return m
+    obj4 = lambda mm: float(np.mean([mm.objective_crn(50072 + i, 16384) for i in range(4)]))
+    sets_of = lambda mm: [set(np.flatnonzero(mm.alpha[k] >= 0.5).tolist()) for k in range(mm.K)]
+    rec = {}
+    if a.pm_recycle and a.pm_K > 1:
+        # sec. 50.72: the unchanged method on the same seed (should reproduce secs. 50.69 / 50.71), then the recycled fit
+        t0 = time.perf_counter(); mb = one(None); tb = time.perf_counter() - t0
+        rec.update(base_sets=sets_of(mb), base_obj=obj4(mb), base_seconds=tb,
+                   base_weights=";".join(f"{v:.4g}" for v in np.exp(mb.lw)))
+        m = one(dict(at=(60, 120, 180), refine=30, M=3, N=8192, dead=0.01, max_attempts=3))
+        lg = m.recycle_log
+        rec.update(pre_sets=sets_of(m), rec_obj_predrop=obj4(m), rec_tests=len(lg),
+                   rec_attempts=len({(e["t"], e["slot"]) for e in lg}), rec_accepted=sum(e["accepted"] for e in lg),
+                   rec_acc_small=sum(e["accepted"] and e["proposal"] == "small" for e in lg),
+                   rec_acc_large=sum(e["accepted"] and e["proposal"] == "large" for e in lg),
+                   rec_acc_resid=sum(e["accepted"] and e["proposal"] == "resid" for e in lg),
+                   pre_weights=";".join(f"{v:.4g}" for v in np.exp(m.lw)))
+        dr = m.end_drop(M=4, N=16384)
+        rec.update(n_dropped=len(dr), dropped_max_weight=max([e["weight"] for e in dr], default=0.0),
+                   rec_obj_final=obj4(m))
+    else:
+        m = one(None)
     w = np.exp(m.lw)
     sets = [set(np.flatnonzero(m.alpha[k] >= 0.5).tolist()) for k in range(m.K)]
     sel = [(k, j) for k in range(m.K) for j in sets[k]]
@@ -176,7 +199,7 @@ def fit_gemsspm(X, y, task, seed, a):
                            pm_sigma=a.pm_sigma if task == "regression" else "", omega_mean=m.a / (m.a + m.b),
                            max_alpha_mu=float(np.abs(m.alpha * m.mu).max()), n_comp_w01=len(keep),
                            sigma_hat=m.sigma_hat() if task == "regression" else np.nan,
-                           share2_w01=float(np.mean([len(sets[k]) >= 2 for k in keep])) if keep else 0.0))
+                           share2_w01=float(np.mean([len(sets[k]) >= 2 for k in keep])) if keep else 0.0), rec=rec)
 
 
 FIT = dict(susie=fit_susie, sparsevb=fit_sparsevb, amvi=fit_amvi, l0=fit_l0, gemsspm=fit_gemsspm)
@@ -196,6 +219,8 @@ def main():
     ap.add_argument("--pm-tau", dest="pm_tau", type=float, default=1.0, help="sec. 50.68: GEMSS-pm slab s.d.")
     ap.add_argument("--pm-sigma", dest="pm_sigma", choices=["parity", "oracle", "learn", "lasso"], default="parity",
                     help="sec. 50.68: GEMSS-pm noise s.d. in regression (1 or sqrt(1/5)); sec. 50.70: learn, lasso")
+    ap.add_argument("--pm-recycle", dest="pm_recycle", action="store_true",
+                    help="sec. 50.72: recycle dead components during the fit, end-drop by Li et al.'s margin")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     from d_select import real_data
@@ -221,6 +246,13 @@ def main():
         prior = a.method + (f"_{a.amvi_sigma}" if a.method == "amvi" else "")
         if a.method == "gemsspm":
             prior = f"gemsspm_K{a.pm_K}_tau{a.pm_tau:g}" + (f"_{a.pm_sigma}" if task == "regression" and a.pm_sigma != "parity" else "")
+            rc = r.pop("rec", {})
+            if rc:                                      # sec. 50.72
+                prior += "_rec"
+                bu, pu = set().union(*rc.pop("base_sets")), set().union(*rc.pop("pre_sets"))
+                r["extra"].update(base_union=len(bu), base_found=hit(bu), pre_union=len(pu), pre_found=hit(pu),
+                                  lost_in_drop=";".join(map(str, sorted(e for e in eff if not any(abs(R[e, j]) >= 0.9 for j in r["union"])
+                                                                     and any(abs(R[e, j]) >= 0.9 for j in pu)))), **rc)
             if task == "regression":                    # sec. 50.70: the true noise s.d. on the standardised y
                 y_raw = X[:, eff] @ b + np.random.default_rng((cp.XCODE[a.dataset], 50053, seed)).normal(0.0, 1.0, n)
                 r["extra"]["sigma_true"] = 1.0 / float(y_raw.std())
