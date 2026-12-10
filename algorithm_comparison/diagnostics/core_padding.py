@@ -719,10 +719,75 @@ def pmnoise_analyze(a):
             secs=("fit_seconds", "median")).round(3).to_string())
 
 
+def recycle_analyze(a):
+    """Sec. 50.72 readings (fixed before the run; COMPARISON_PLAN sec. 50.72). Recycled GEMSS-pm (PM_*_rec.csv in --dir)
+    with the shootout (--ref-dir) and the earlier GEMSS-pm files (--dir2: sec. 50.69 battery_pm, --dir3: sec. 50.71
+    battery_pm_noise) for context:
+      1 regression (semireg, learned noise, K 12): mean union <= 6.5 and mean planted found >= 3.8 (20 fits)
+      2 classification (K 12, tau 1): eligible (sec. 50.53 rule) and not dominated in (found, union) by the unchanged
+        K 12 tau 1 entry
+    PASS if both. Reported: accepted recycles, objective change, drops, planted effects lost in the drop, reproduction
+    of the earlier entries by the unchanged refit."""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40)
+    src = ([(a.ref_dir, pat) for pat in SHOOTOUT_PATS] + [(a.dir, "PM_*_rec.csv"), (a.dir2, "PM_*_K12_tau1.csv"),
+           (a.dir3, "PM_*_K1*_tau1_learn.csv")])
+    t, r = shootout_tables(src)
+    print(t[t.method.str.startswith("gemsspm")].round(3).to_string(index=False)); print()
+    print(r.round(2).sort_values(["task", "eligible", "found"], ascending=[True, False, False]).to_string(index=False))
+    R = r.set_index(["task", "method"])
+    ok = {}
+    k = ("regression", "gemsspm_K12_tau1_learn_rec")
+    if k in R.index:
+        x = R.loc[k]
+        ok["1_regression"] = bool(x.complete and x.union <= 6.5 and x.found >= 3.8)
+        print(f"\n1 regression: union {x.union:.2f} (<= 6.5), found {x.found:.2f} (>= 3.8) -> "
+              f"{'pass' if ok['1_regression'] else 'FAIL'}")
+    k, k0 = ("classification", "gemsspm_K12_tau1_rec"), ("classification", "gemsspm_K12_tau1")
+    if k in R.index and k0 in R.index:
+        x, x0 = R.loc[k], R.loc[k0]
+        dom = (x0.found >= x.found) and (x0.union <= x.union) and ((x0.found > x.found) or (x0.union < x.union))
+        ok["2_classification"] = bool(x.eligible and not dom)
+        print(f"2 classification: eligible {x.eligible} (R1 {x.R1}, R2 {x.R2}, R3 {x.R3}, sparse {x['sparse']}); "
+              f"({x.found:.2f}, {x.union:.1f}) vs unchanged ({x0.found:.2f}, {x0.union:.1f}) dominated {dom} -> "
+              f"{'pass' if ok['2_classification'] else 'FAIL'}")
+    print("SUMMARY", "PASS" if len(ok) == 2 and all(ok.values()) else "FAIL", ok)
+    for task, g in r[r.frontier].groupby("task"):
+        print(f"  frontier {task}: " + "; ".join(f"{q.method} ({q.found:.2f}, {q.union:.1f})"
+                                               for _, q in g.sort_values("union").iterrows()))
+    d = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(a.dir, "PM_*_rec.csv"))) if os.path.getsize(f) > 0],
+                  ignore_index=True)
+    d["obj_gain"] = d.rec_obj_predrop - d.base_obj
+    d["any_acc"] = d.rec_accepted > 0
+    d["lost"] = d.lost_in_drop.fillna("").astype(str).map(lambda z: len([u for u in z.split(";") if u and u != "nan"]))
+    print("\nper dataset and labels (means; obj_gain = recycled before the drop minus unchanged, lower = better optimum):")
+    print(d.groupby(["dataset", "labels"]).agg(
+        fits=("seed", "size"), base_union=("base_union", "mean"), base_found=("base_found", "mean"),
+        pre_union=("pre_union", "mean"), pre_found=("pre_found", "mean"), union=("union_direct", "mean"),
+        found=("planted_found_union", "mean"), K_final=("components", "mean"), dropped=("n_dropped", "mean"),
+        lost=("lost", "sum"), tests=("rec_tests", "mean"), accepted=("rec_accepted", "sum"),
+        fits_acc=("any_acc", "sum"), small=("rec_acc_small", "sum"), large=("rec_acc_large", "sum"),
+        resid=("rec_acc_resid", "sum"), obj_gain=("obj_gain", "mean"), obj_better=("obj_gain", lambda z: (z < 0).mean()),
+        secs=("fit_seconds", "median")).round(3).to_string())
+    one_live = d.base_weights.map(lambda z: sum(float(v) >= 0.01 for v in str(z).split(";")) == 1)
+    print(f"accepted recycles in the fits whose unchanged run had one live component: "
+          f"{int(d[one_live].rec_accepted.sum())} in {int(one_live.sum())} fits; elsewhere {int(d[~one_live].rec_accepted.sum())}"
+          f" in {int((~one_live).sum())}")
+    # reproduction of the earlier entries by the unchanged refit (same seed, same code path)
+    prev = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(a.dir2, "PM_*_K12_tau1.csv")))
+                      + sorted(glob.glob(os.path.join(a.dir3, "PM_*_K12_tau1_learn.csv")))], ignore_index=True)
+    prev = prev[prev.labels.isin(["semi", "real"]) | prev.prior.str.endswith("_learn")]
+    mm = d.merge(prev[["dataset", "labels", "seed", "union_direct", "planted_found_union"]],
+                 on=["dataset", "labels", "seed"], suffixes=("", "_prev"))
+    same = (mm.base_union == mm.union_direct_prev) & ((mm.base_found == mm.planted_found_union_prev)
+                                                      | (mm.base_found.isna() & mm.planted_found_union_prev.isna()))
+    print(f"unchanged refit reproduces the earlier entries (union and found): {int(same.sum())} of {len(mm)}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze",
-                                     "ssl-analyze", "sweep-analyze", "shootout-analyze", "pm-analyze", "pmnoise-analyze"])
+                                     "ssl-analyze", "sweep-analyze", "shootout-analyze", "pm-analyze", "pmnoise-analyze",
+                                     "recycle-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
@@ -730,6 +795,7 @@ def main():
     ap.add_argument("--dir")
     ap.add_argument("--ref-dir", dest="ref_dir", help="sec. 50.68: the sec. 50.53 shootout files")
     ap.add_argument("--dir2", help="sec. 50.70: the sec. 50.69 GEMSS-pm files (context)")
+    ap.add_argument("--dir3", help="sec. 50.72: the sec. 50.71 GEMSS-pm noise files (context)")
     ap.add_argument("--prior", choices=["mc", "exact", "ss", "ssl", "mom", "adopted"], default="mc",
                     help="sec. 50.43; ssl: sec. 50.48; mom, adopted (regression default): sec. 50.53")
     ap.add_argument("--mom-tau", dest="mom_tau", type=float, default=1.0, help="sec. 50.53: MOM slab scale")
@@ -748,7 +814,7 @@ def main():
     {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
      "supports-analyze": supports_analyze, "slab-analyze": slab_analyze, "ssl-analyze": ssl_analyze,
      "sweep-analyze": sweep_analyze, "shootout-analyze": shootout_analyze, "pm-analyze": pm_analyze,
-     "pmnoise-analyze": pmnoise_analyze}[a.mode](a)
+     "pmnoise-analyze": pmnoise_analyze, "recycle-analyze": recycle_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":
