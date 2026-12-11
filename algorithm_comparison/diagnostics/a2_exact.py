@@ -11,7 +11,9 @@ A2       exact optimum of KL(q(gamma) || p(gamma | y)) over mixtures of K produc
 Readout  identical components merged (all parameters within 0.01); live: weight >= 0.01; support: inclusion >= 0.5;
          copy: a live component whose support equals that of a heavier live component.
 Usage    a2_exact.py --check                      (C1-C3)
-         a2_exact.py --dataset diabetes --seeds 1 2 ... --out x.csv
+         a2_exact.py --dataset diabetes --seeds 1 2 ... [--K 12] --out x.csv
+Sec. 50.76 adds K (scarce components: 2, 3, 4) and per design: count of feature sets with exact probability >= 0.05,
+         exact probability of the distinct supports of the live components (current, A2), and the top-K probability.
 """
 import argparse, csv, os, sys, time
 import numpy as np
@@ -227,7 +229,14 @@ def run_one(dataset, seed, K):
     keepc, wtc = merge_identical(m.lw, [m.alpha, m.mu, m.v])
     compsc = ";".join(f"{w:.3f}:" + "-".join(map(str, np.flatnonzero(m.alpha[k] >= 0.5)))
                       for k, w in sorted(zip(keepc, wtc), key=lambda x: -x[1]) if w >= 0.01)
-    return dict(dataset=dataset, seed=seed, p=p, sigma=sigma, cols="-".join(map(str, cols)),
+    # sec. 50.76: exact probability of the distinct supports of the live components, against the top-K sets
+    pex = np.exp(lp); pw = 2 ** np.arange(p)[::-1]
+    def live_mass(alpha, keep_, wt_):
+        sup = {tuple((alpha[k] >= 0.5).astype(int)) for k, w in zip(keep_, wt_) if w >= 0.01}
+        return float(sum(pex[int(np.array(s) @ pw)] for s in sup))
+    return dict(dataset=dataset, seed=seed, K=K, p=p, sigma=sigma, cols="-".join(map(str, cols)),
+                exact_n05=int((pex >= 0.05).sum()), topK_mass=float(np.sort(pex)[::-1][:K].sum()),
+                cur_mass=live_mass(m.alpha, keepc, wtc), a2_mass=live_mass(al, keep, wt),
                 group_rmax=";".join(f"{r:.2f}" for r in rmax),
                 planted_pip=";".join(f"{expip[B[0]]:.2f}" for B in G), exact_n90=n90, logZ=ex["logZ"],
                 cur_kl=L + ex["logZ"], cur_kl_se=se, cur_kl_gamma=c_klg, cur_live=c_live, cur_copies=c_copy,
