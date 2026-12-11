@@ -783,11 +783,60 @@ def recycle_analyze(a):
     print(f"unchanged refit reproduces the earlier entries (union and found): {int(same.sum())} of {len(mm)}")
 
 
+def dup_analyze(a):
+    """Sec. 50.77 rules (fixed before the run; COMPARISON_PLAN sec. 50.77). GEMSS-pm with the penalty on identical
+    supports (PM_*_dup*.csv in --dir), per lambda:
+      1 regression (semireg, learned noise, K 12): mean union <= 6.5 and mean planted found >= 3.8 (20 fits)
+      2 classification (K 12, tau 1): eligible (sec. 50.53 rule) and not dominated in (found, union) by the unchanged
+        K 12 tau 1 entry (--dir2)
+    PASS if some lambda passes both (four values tried); the smallest passing lambda reported. Context: shootout
+    (--ref-dir), unchanged regression (--dir3)."""
+    pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40)
+    src = ([(a.ref_dir, pat) for pat in SHOOTOUT_PATS] + [(a.dir, "PM_*_dup*.csv"), (a.dir2, "PM_*_K12_tau1.csv"),
+           (a.dir3, "PM_*_K12_tau1_learn.csv")])
+    t, r = shootout_tables(src)
+    print(t[t.method.str.startswith("gemsspm")].round(3).to_string(index=False)); print()
+    print(r.round(2).sort_values(["task", "eligible", "found"], ascending=[True, False, False]).to_string(index=False))
+    R = r.set_index(["task", "method"])
+    k0 = ("classification", "gemsspm_K12_tau1")
+    passing = []
+    for lam in (1, 3, 10, 30):
+        ok = {}
+        k = ("regression", f"gemsspm_K12_tau1_learn_dup{lam:g}")
+        if k in R.index:
+            x = R.loc[k]
+            ok["1"] = bool(x.complete and x.union <= 6.5 and x.found >= 3.8)
+            print(f"\nlambda {lam}: 1 regression union {x.union:.2f} (<= 6.5), found {x.found:.2f} (>= 3.8) -> "
+                  f"{'pass' if ok['1'] else 'FAIL'}")
+        k = ("classification", f"gemsspm_K12_tau1_dup{lam:g}")
+        if k in R.index and k0 in R.index:
+            x, x0 = R.loc[k], R.loc[k0]
+            dom = (x0.found >= x.found) and (x0.union <= x.union) and ((x0.found > x.found) or (x0.union < x.union))
+            ok["2"] = bool(x.eligible and not dom)
+            print(f"lambda {lam}: 2 classification eligible {x.eligible} (R1 {x.R1}, R2 {x.R2}, R3 {x.R3}, sparse "
+                  f"{x['sparse']}); ({x.found:.2f}, {x.union:.1f}) vs unchanged ({x0.found:.2f}, {x0.union:.1f}) "
+                  f"dominated {dom} -> {'pass' if ok['2'] else 'FAIL'}")
+        if len(ok) == 2 and all(ok.values()):
+            passing.append(lam)
+    print("\nSUMMARY", f"PASS (smallest passing lambda {min(passing)}; passing {passing}; four values tried)"
+          if passing else "FAIL (no lambda passes both rules; four values tried)")
+    for task, g in r[r.frontier].groupby("task"):
+        print(f"  frontier {task}: " + "; ".join(f"{q.method} ({q.found:.2f}, {q.union:.1f})"
+                                               for _, q in g.sort_values("union").iterrows()))
+    d = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(a.dir, "PM_*_dup*.csv"))) if os.path.getsize(f) > 0],
+                  ignore_index=True)
+    print("\ndiagnostics per lambda, dataset and labels (means):")
+    print(d.groupby(["pm_dup", "labels", "dataset"]).agg(
+        fits=("seed", "size"), union=("union_direct", "mean"), found=("planted_found_union", "mean"),
+        live=("n_comp_w01", "mean"), copies=("copies_w01", "mean"), distinct=("distinct_w01", "mean"),
+        collision=("collision", "mean"), secs=("fit_seconds", "median")).round(3).to_string())
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["fit", "analyze", "count", "count-analyze", "supports-analyze", "slab-analyze",
                                      "ssl-analyze", "sweep-analyze", "shootout-analyze", "pm-analyze", "pmnoise-analyze",
-                                     "recycle-analyze"])
+                                     "recycle-analyze", "dup-analyze"])
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--method", choices=["GEMSS_default", "F3J_03"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
@@ -814,7 +863,8 @@ def main():
     {"fit": fit_mode, "analyze": analyze_mode, "count": count_mode, "count-analyze": count_analyze,
      "supports-analyze": supports_analyze, "slab-analyze": slab_analyze, "ssl-analyze": ssl_analyze,
      "sweep-analyze": sweep_analyze, "shootout-analyze": shootout_analyze, "pm-analyze": pm_analyze,
-     "pmnoise-analyze": pmnoise_analyze, "recycle-analyze": recycle_analyze}[a.mode](a)
+     "pmnoise-analyze": pmnoise_analyze, "recycle-analyze": recycle_analyze,
+     "dup-analyze": dup_analyze}[a.mode](a)
 
 
 if __name__ == "__main__":
