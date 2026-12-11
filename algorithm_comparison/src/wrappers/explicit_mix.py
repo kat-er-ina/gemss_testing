@@ -163,7 +163,8 @@ class ExplicitMixture:
     """State: alpha, mu, v (K, p); log weights lw (K,); q(omega) Beta(a, b) if learned."""
 
     def __init__(self, X, y, K, sigma=1.0, tau=1.0, omega=None, a0=1.0, b0=1.0, seed=0, lik="gaussian",
-                 xi_frozen=None, engine="auto", learn_noise=False, c0=1e-3, d0=1e-3):
+                 xi_frozen=None, engine="auto", learn_noise=False, c0=1e-3, d0=1e-3,
+                 dup_penalty=0.0):
         self.X = np.asarray(X, float); self.y = np.asarray(y, float)
         self.engine = ("numba" if HAVE_NUMBA else "python") if engine == "auto" else engine
         if self.engine == "numba":
@@ -171,6 +172,7 @@ class ExplicitMixture:
             self.XF = np.asfortranarray(self.X)
         self.n, self.p = self.X.shape
         self.K, self.sigma, self.tau2 = K, float(sigma), float(tau) ** 2
+        self.dup_penalty = float(dup_penalty)          # sec. 50.77: lambda (nats); 0 = off
         self.omega = omega                      # None -> learned q(omega)
         self.a0, self.b0 = a0, b0
         self.rng = np.random.default_rng(seed)
@@ -364,6 +366,8 @@ class ExplicitMixture:
             c1 = EP1d - 2 * c2 * mu_k
             c0 = EP1 - c1 * mu_k - c2 * (mu_k ** 2 + v_k)
             shift = c0 - Phi0
+            if self.dup_penalty > 0:
+                shift = shift + self.dup_shift(k)
         else:
             c1 = c2 = shift = np.zeros(p); D_k = 0.0
             if tilt is not None:
@@ -405,6 +409,24 @@ class ExplicitMixture:
         self.alpha[k], self.mu[k], self.v[k] = a_k, mu_k, v_k
         self.update_xi(k)
         return D_k
+
+    def dup_shift(self, k):
+        """Sec. 50.77: (1 / pi_k) d/d alpha_kj of lambda sum_{k != l} pi_k pi_l P(S_k = S_l), with
+        P(S_k = S_l) = prod_j c_klj, c_klj = alpha_kj alpha_lj + (1 - alpha_kj)(1 - alpha_lj). P is linear in alpha_kj,
+        so this is the exact logit shift of the coordinate update (subtracted from the logit via `shift`)."""
+        a = np.clip(self.alpha, 0.0, 1.0); pi = np.exp(self.lw)
+        c = a[k] * a + (1 - a[k]) * (1 - a)                                  # (K, p)
+        lc = np.log(np.maximum(c, 1e-300))
+        g = np.exp(lc.sum(1)[:, None] - lc) * (2 * a - 1)                     # P_kl / c_klj * (2 alpha_lj - 1)
+        g[k] = 0.0
+        return 2.0 * self.dup_penalty * (pi @ g)
+
+    def dup_collision(self):
+        """Sec. 50.77: sum_{k != l} pi_k pi_l P(S_k = S_l) (without lambda)."""
+        a = np.clip(self.alpha, 0.0, 1.0); pi = np.exp(self.lw)
+        lc = np.log(np.maximum(a[:, None, :] * a[None] + (1 - a[:, None, :]) * (1 - a[None]), 1e-300))
+        P = np.exp(lc.sum(2)); np.fill_diagonal(P, 0.0)
+        return float(pi @ P @ pi)
 
     def update_weights(self, D, rho_w, floor=np.log(1e-8)):
         L = self.comp_L()

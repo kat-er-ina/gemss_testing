@@ -25,6 +25,8 @@ Methods
             Sec. 50.70: --pm-sigma learn (shared mean-field q(sigma^-2), explicit_mix learn_noise=True, start sigma 1)
             or lasso (sigma fixed at the CV-lasso estimate RSS / (n - df), LassoCV 5 folds, random_state seed, as
             sec. 50.10); sigma_hat and the true sigma (1 / sd of the raw semireg y) recorded.
+            Sec. 50.77: --pm-dup lambda (penalty on identical supports, explicit_mix dup_penalty; prior suffix
+            _dup<lambda>); copies_w01, distinct_w01 and the final collision probability recorded.
 Data: core_padding's labels (real / semi / semireg) on the standardised X of diabetes or preterm.
 Rows: the battery columns of core_padding count (per-solution counts, union, planted found with near-duplicates
 |r| >= 0.9, max |coef|, padding 0 by construction).
@@ -161,7 +163,7 @@ def fit_gemsspm(X, y, task, seed, a):
     def one(recycle):
         m = em.ExplicitMixture(X, y, K=a.pm_K, sigma=sigma, tau=a.pm_tau, omega=None, a0=1.0, b0=1.0, seed=seed,
                                lik="logistic" if task == "classification" else "gaussian",
-                               learn_noise=task == "regression" and a.pm_sigma == "learn")
+                               learn_noise=task == "regression" and a.pm_sigma == "learn", dup_penalty=a.pm_dup)
         if a.pm_K > 1:
             m.init_screened(sweeps=30)
         m.meanfield_multistart(0)
@@ -192,6 +194,10 @@ def fit_gemsspm(X, y, task, seed, a):
     sets = [set(np.flatnonzero(m.alpha[k] >= 0.5).tolist()) for k in range(m.K)]
     sel = [(k, j) for k in range(m.K) for j in sets[k]]
     keep = [k for k in range(m.K) if w[k] >= 0.01]
+    # sec. 50.77 diagnostics: copies = live components whose support equals a heavier live component's
+    seen, ncopy = set(), 0
+    for k in sorted(keep, key=lambda k: -w[k]):
+        s_ = tuple(sorted(sets[k])); ncopy += s_ in seen; seen.add(s_)
     return dict(counts=[len(s_) for s_ in sets], sets=sets, union=set().union(*sets),
                 max_coef=float(max(abs(m.mu[k, j]) for k, j in sel)) if sel else 0.0,
                 sets_w01=[sets[k] for k in keep],
@@ -199,7 +205,9 @@ def fit_gemsspm(X, y, task, seed, a):
                            pm_sigma=a.pm_sigma if task == "regression" else "", omega_mean=m.a / (m.a + m.b),
                            max_alpha_mu=float(np.abs(m.alpha * m.mu).max()), n_comp_w01=len(keep),
                            sigma_hat=m.sigma_hat() if task == "regression" else np.nan,
-                           share2_w01=float(np.mean([len(sets[k]) >= 2 for k in keep])) if keep else 0.0), rec=rec)
+                           share2_w01=float(np.mean([len(sets[k]) >= 2 for k in keep])) if keep else 0.0,
+                           copies_w01=ncopy, distinct_w01=len(seen), collision=m.dup_collision(), pm_dup=a.pm_dup),
+                rec=rec)
 
 
 FIT = dict(susie=fit_susie, sparsevb=fit_sparsevb, amvi=fit_amvi, l0=fit_l0, gemsspm=fit_gemsspm)
@@ -221,6 +229,8 @@ def main():
                     help="sec. 50.68: GEMSS-pm noise s.d. in regression (1 or sqrt(1/5)); sec. 50.70: learn, lasso")
     ap.add_argument("--pm-recycle", dest="pm_recycle", action="store_true",
                     help="sec. 50.72: recycle dead components during the fit, end-drop by Li et al.'s margin")
+    ap.add_argument("--pm-dup", dest="pm_dup", type=float, default=0.0,
+                    help="sec. 50.77: lambda (nats) of the penalty on identical supports; 0 = off")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     from d_select import real_data
@@ -246,6 +256,8 @@ def main():
         prior = a.method + (f"_{a.amvi_sigma}" if a.method == "amvi" else "")
         if a.method == "gemsspm":
             prior = f"gemsspm_K{a.pm_K}_tau{a.pm_tau:g}" + (f"_{a.pm_sigma}" if task == "regression" and a.pm_sigma != "parity" else "")
+            if a.pm_dup > 0:                            # sec. 50.77
+                prior += f"_dup{a.pm_dup:g}"
             rc = r.pop("rec", {})
             if rc:                                      # sec. 50.72
                 prior += "_rec"
