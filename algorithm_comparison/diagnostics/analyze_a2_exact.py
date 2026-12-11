@@ -1,5 +1,6 @@
 """Scores plan sec. 50.74 (rules fixed there). Usage: analyze_a2_exact.py <dir with A2_*.csv>
-Sec. 50.76 (scarce components): analyze_a2_exact.py --scarce <dir with A2_K{2,3,4}_*.csv>"""
+Sec. 50.76 (scarce components): analyze_a2_exact.py --scarce <dir with A2_K{2,3,4}_*.csv>
+Sec. 50.79 (20 features): analyze_a2_exact.py --big <dir with A2_K*_*_s*.csv>"""
 import glob, os, sys
 import numpy as np, pandas as pd
 
@@ -75,8 +76,50 @@ def scarce(path):
         print(f"  K {r.K} {r.dataset} {r.seed} (sets >= 0.05: {r.exact_n05})\n    current: {r.cur_comps}\n    A2:      {r.a2_comps}")
 
 
+def big(path):
+    """Sec. 50.79: 20 features (groups of 4), K = 2, 3, 4, 6, 12. Rules per K as sec. 50.76 (copies <= 5 % in designs with
+    >= K exact sets of probability >= 0.05; group distance A2 < current in both datasets); K 2, 3, 4 scored; K 6 only if
+    >= 5 designs qualify; K 12 reported without a rule. PASS if every scored K passes both."""
+    d = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(path, "A2_K*_*.csv")))], ignore_index=True)
+    print("fits", len(d), d.groupby(["K", "dataset"]).size().to_dict(), "| group size", d.gsize.unique(),
+          "| starts", d.n_starts.unique())
+    ok, rows = {}, []
+    for K, g in d.groupby("K"):
+        s = g[g.exact_n05 >= K]
+        sh = s.a2_copies.sum() / max(s.a2_live.sum(), 1)
+        tv = g.groupby("dataset").agg(cur_tv=("cur_tv", "mean"), a2_tv=("a2_tv", "mean"))
+        scored = K in (2, 3, 4) or (K == 6 and len(s) >= 5)
+        c1, c2 = sh <= 0.05, bool((tv.a2_tv < tv.cur_tv).all() and len(tv) == 2)
+        if scored:
+            ok[f"K{K}_copies"], ok[f"K{K}_group_distance"] = c1, c2
+        tag = "" if scored else "  [not scored]"
+        print(f"\nK {K}: designs {len(g)}, qualifying {len(s)}{tag}")
+        print(f"  (1) A2 copies {s.a2_copies.sum()} of {s.a2_live.sum()} live = {sh:.1%} (<= 5 %) -> {'pass' if c1 else 'FAIL'}"
+              f"   [current: {s.cur_copies.sum()} of {s.cur_live.sum()}; all designs A2 {g.a2_copies.sum()}/{g.a2_live.sum()},"
+              f" current {g.cur_copies.sum()}/{g.cur_live.sum()}]")
+        print("  (2) group distance:", "; ".join(f"{i} current {r.cur_tv:.4f} vs A2 {r.a2_tv:.4f}" for i, r in tv.iterrows()),
+              f"-> {'pass' if c2 else 'FAIL'}")
+        rows.append(dict(K=K, qualifying=len(s), a2_mass_share=(s.a2_mass / s.topK_mass).mean() if len(s) else np.nan,
+                         cur_mass_share=(s.cur_mass / s.topK_mass).mean() if len(s) else np.nan,
+                         a2_kl=g.a2_kl.mean(), cur_kl=g.cur_kl.mean(), cur_kl_gamma=g.cur_kl_gamma.mean(),
+                         gap_random=(g.a2_best_random - g.a2_kl).mean(), gap_random_max=(g.a2_best_random - g.a2_kl).max(),
+                         random_within_002=((g.a2_best_random - g.a2_kl) <= 0.02).mean(),
+                         gap_current=(g.a2_best_current - g.a2_kl).mean(), gap_posterior=(g.a2_best_posterior - g.a2_kl).mean(),
+                         sec_a2=g.sec_a2.median()))
+    print("\nSUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
+    print("VERDICT", "PASS" if ok and all(ok.values()) else "FAIL")
+    pd.set_option("display.width", 250)
+    print("\ndiagnostics (gap_* = best KL from that kind of start minus the best overall, nats):")
+    print(pd.DataFrame(rows).round(4).to_string(index=False))
+    print("\ncomponents in qualifying designs with an A2 copy (weight: support):")
+    for r in d[(d.a2_copies > 0) & (d.exact_n05 >= d.K)].itertuples():
+        print(f"  K {r.K} {r.dataset} {r.seed} (sets >= 0.05: {r.exact_n05})\n    current: {r.cur_comps}\n    A2:      {r.a2_comps}")
+
+
 if __name__ == "__main__":
-    if "--scarce" in sys.argv:
+    if "--big" in sys.argv:
+        big([x for x in sys.argv[1:] if x != "--big"][0])
+    elif "--scarce" in sys.argv:
         scarce([x for x in sys.argv[1:] if x != "--scarce"][0])
     else:
         main()

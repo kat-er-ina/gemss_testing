@@ -12,6 +12,8 @@ Readout  identical components merged (all parameters within 0.01); live: weight 
          copy: a live component whose support equals that of a heavier live component.
 Usage    a2_exact.py --check                      (C1-C3)
          a2_exact.py --dataset diabetes --seeds 1 2 ... [--K 12] --out x.csv
+Sec. 50.79 adds --group-size (4: 20 features) and --n-starts (10: 5 random, 4 posterior, 1 current); best KL per kind
+         of start recorded. Inclusion probability 5 / p (= 5 / 15 before).
 Sec. 50.76 adds K (scarce components: 2, 3, 4) and per design: count of feature sets with exact probability >= 0.05,
          exact probability of the distinct supports of the live components (current, A2), and the top-K probability.
 """
@@ -29,7 +31,7 @@ K_DEF, TAU = 12, 1.0
 
 
 # ------------------------------------------------------------------------------------------------ designs
-def design(dataset, seed):
+def design(dataset, seed, gsize=3):
     import core_padding as cp
     from d_select import real_data
     from sklearn.preprocessing import StandardScaler
@@ -43,13 +45,13 @@ def design(dataset, seed):
     chosen, groups = [int(e) for e in eff], []
     for e in eff:
         order = np.argsort(-np.abs(R[e]), kind="stable")
-        nb = [int(j) for j in order if j != e and ok[j] and j not in chosen][:2]
+        nb = [int(j) for j in order if j != e and ok[j] and j not in chosen][:gsize - 1]
         chosen += nb
         groups.append([int(e)] + nb)
     cols = [c for g in groups for c in g]
     Xs = X[:, cols]
-    G = [list(range(3 * g, 3 * g + 3)) for g in range(len(groups))]
-    rmax = [float(max(abs(R[g[0], g[1]]), abs(R[g[0], g[2]]))) for g in groups]
+    G = [list(range(gsize * g, gsize * g + gsize)) for g in range(len(groups))]
+    rmax = [float(max(abs(R[g[0], h]) for h in g[1:])) for g in groups]
     return Xs, y, sigma, G, cols, rmax
 
 
@@ -77,24 +79,26 @@ def a2_obj(z, M, lp, K):
 def a2_fit(M, lp, K, starts, maxiter=3000):
     p = M.shape[1]
     bnds = [(-25, 25)] * (K * p) + [(-40, 40)] * K
-    best = None
+    best, kind = None, {}
     for tag, z0 in starts:
         r = minimize(a2_obj, z0, args=(M, lp, K), jac=True, method="L-BFGS-B", bounds=bnds,
                      options=dict(maxiter=maxiter, maxfun=4 * maxiter, ftol=1e-13, gtol=1e-9))
         if best is None or r.fun < best[0]:
             best = (float(r.fun), tag, r.x)
+        t = tag.rstrip("0123456789"); kind[t] = min(kind.get(t, np.inf), float(r.fun))
     F, tag, z = best
     th = z[:K * p].reshape(K, p); ph = z[K * p:]
+    a2_fit.kind = kind                                                  # sec. 50.79: best KL per kind of start
     return F, tag, 1 / (1 + np.exp(-th)), ph - logsumexp(ph)
 
 
-def a2_starts(M, lp, K, cur_alpha, cur_lw, rng):
+def a2_starts(M, lp, K, cur_alpha, cur_lw, rng, n_random=10, n_post=9):
     p = M.shape[1]
     out = []
-    for i in range(10):
+    for i in range(n_random):
         out.append((f"random{i}", np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)])))
     pr = np.exp(lp); pr /= pr.sum()
-    for i in range(9):
+    for i in range(n_post):
         idx = rng.choice(len(pr), K, p=pr)
         th = np.where(M[idx] == 1, np.log(9.0), -np.log(9.0))
         out.append((f"posterior{i}", np.concatenate([th.ravel(), np.zeros(K)])))
@@ -200,17 +204,17 @@ def checks():
 
 
 # ------------------------------------------------------------------------------------------------ main
-def run_one(dataset, seed, K):
-    Xs, y, sigma, G, cols, rmax = design(dataset, seed)
-    p = Xs.shape[1]
+def run_one(dataset, seed, K, gsize=3, n_starts=20):
+    Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
+    p = Xs.shape[1]; om = 5 / p                                         # 5 / 15 in secs. 50.74-78
     t0 = time.perf_counter()
-    ex = em.exact_posterior(Xs, y, sigma, TAU, 5 / 15)
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
     t_ex = time.perf_counter() - t0
     M = ex["masks"].astype(float); lp = ex["logprob"]
     pr = np.sort(np.exp(lp))[::-1]
     n90 = int(np.searchsorted(np.cumsum(pr), 0.9) + 1)
     t0 = time.perf_counter()
-    m = em.ExplicitMixture(Xs, y, K=K, sigma=sigma, tau=TAU, omega=5 / 15, seed=seed)
+    m = em.ExplicitMixture(Xs, y, K=K, sigma=sigma, tau=TAU, omega=om, seed=seed)
     m.init_screened(sweeps=30); m.meanfield_multistart(0); m.fit(n_iter=300, S=256)
     t_cur = time.perf_counter() - t0
     L, se = m.objective(S=16384)
@@ -218,7 +222,9 @@ def run_one(dataset, seed, K):
     c_klg = kl_gamma(m.alpha, m.lw, M, lp)
     t0 = time.perf_counter()
     rng = np.random.default_rng((50074, seed, len(dataset)))
-    F, tag, al, lw2 = a2_fit(M, lp, K, a2_starts(M, lp, K, m.alpha, m.lw, rng))
+    nr, npost = (10, 9) if n_starts == 20 else (n_starts // 2, n_starts - n_starts // 2 - 1)
+    F, tag, al, lw2 = a2_fit(M, lp, K, a2_starts(M, lp, K, m.alpha, m.lw, rng, nr, npost))
+    kind = dict(a2_fit.kind)
     t_a2 = time.perf_counter() - t0
     a_live, a_copy, a_dist = copies(al, lw2, [al])
     tv = lambda alpha, lw: float(np.mean([0.5 * np.abs(group_probs(alpha, lw, B) - exact_group(ex, B)).sum() for B in G]))
@@ -242,7 +248,9 @@ def run_one(dataset, seed, K):
                 cur_kl=L + ex["logZ"], cur_kl_se=se, cur_kl_gamma=c_klg, cur_live=c_live, cur_copies=c_copy,
                 cur_distinct=c_dist, cur_tv=tv(m.alpha, m.lw), cur_comps=compsc,
                 a2_kl=F, a2_start=tag, a2_live=a_live, a2_copies=a_copy, a2_distinct=a_dist, a2_tv=tv(al, lw2),
-                a2_comps=comps, sec_exact=t_ex, sec_cur=t_cur, sec_a2=t_a2)
+                a2_comps=comps, sec_exact=t_ex, sec_cur=t_cur, sec_a2=t_a2, gsize=gsize, n_starts=n_starts,
+                a2_best_random=kind.get("random", np.nan), a2_best_posterior=kind.get("posterior", np.nan),
+                a2_best_current=kind.get("current", np.nan))
 
 
 def main():
@@ -251,13 +259,15 @@ def main():
     ap.add_argument("--dataset", choices=["diabetes", "preterm"])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
     ap.add_argument("--K", type=int, default=K_DEF)
+    ap.add_argument("--group-size", dest="gsize", type=int, default=3, help="sec. 50.79: 4 -> 20 features")
+    ap.add_argument("--n-starts", dest="n_starts", type=int, default=20, help="sec. 50.79: 10 (5 random, 4 posterior, 1 current)")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.check:
         checks(); return
     rows = []
     for s in a.seeds:
-        r = run_one(a.dataset, s, a.K)
+        r = run_one(a.dataset, s, a.K, a.gsize, a.n_starts)
         rows.append(r)
         print(f"{a.dataset} seed {s}: current live {r['cur_live']} copies {r['cur_copies']} tv {r['cur_tv']:.3f} "
               f"KL {r['cur_kl']:.3f} (gamma {r['cur_kl_gamma']:.3f}) | A2 live {r['a2_live']} copies {r['a2_copies']} "
