@@ -14,6 +14,9 @@ Usage    a2_exact.py --check                      (C1-C3)
          a2_exact.py --dataset diabetes --seeds 1 2 ... [--K 12] --out x.csv
 Sec. 50.79 adds --group-size (4: 20 features) and --n-starts (10: 5 random, 4 posterior, 1 current); best KL per kind
          of start recorded. Inclusion probability 5 / p (= 5 / 15 before).
+Sec. 50.81 adds --starts (six kinds of start, 5 each: random; tempered, stages t 0.1 ... 1 on p(gamma | y)^t; the
+         tempered fit with the overlap penalty off; a search over feature sets; the current fit (1); exact-posterior
+         draws), each kind's best fit read out separately, and --starts-check (T1-T3).
 Sec. 50.76 adds K (scarce components: 2, 3, 4) and per design: count of feature sets with exact probability >= 0.05,
          exact probability of the distinct supports of the live components (current, A2), and the top-K probability.
 """
@@ -105,6 +108,206 @@ def a2_starts(M, lp, K, cur_alpha, cur_lw, rng, n_random=10, n_post=9):
     a = np.clip(cur_alpha, 1e-6, 1 - 1e-6)
     out.append(("current", np.concatenate([np.log(a / (1 - a)).ravel(), np.maximum(cur_lw, -39.0)])))
     return out
+
+
+# ------------------------------------------------------------------------------------------------ sec. 50.81: starts
+T_SCHED = (0.1, 0.2, 0.35, 0.5, 0.7, 1.0)                              # tempering stages: target p(gamma | y)^t
+
+
+def a2_run(z0, M, lp, K, maxiter=3000):
+    """One L-BFGS run of the A2 objective from z0 (the inner step of a2_fit)."""
+    p = M.shape[1]
+    r = minimize(a2_obj, z0, args=(M, lp, K), jac=True, method="L-BFGS-B",
+                 bounds=[(-25, 25)] * (K * p) + [(-40, 40)] * K,
+                 options=dict(maxiter=maxiter, maxfun=4 * maxiter, ftol=1e-13, gtol=1e-9))
+    return float(r.fun), r.x
+
+
+def temper_lp(lp, t):
+    """log of the normalised p(gamma | y)^t (all log-probabilities, prior included, multiplied by t)."""
+    a = t * lp
+    return a - logsumexp(a)
+
+
+def a2_tempered(z0, M, lp, K, sched=T_SCHED):
+    """Joint A2 fit through the stages (each warm-started from the previous); returns KL at t = 1."""
+    z = z0
+    for t in sched:
+        F, z = a2_run(z, M, temper_lp(lp, t), K)
+    return F, z
+
+
+def a2_weights(th, ph0, M, lp, K):
+    """Weights only (components fixed) under the full mixture KL."""
+    p = M.shape[1]
+    def f(ph):
+        v, g = a2_obj(np.concatenate([th.ravel(), ph]), M, lp, K)
+        return v, g[K * p:]
+    r = minimize(f, ph0, jac=True, method="L-BFGS-B", bounds=[(-40, 40)] * K,
+                 options=dict(maxiter=3000, maxfun=12000, ftol=1e-13, gtol=1e-9))
+    return float(r.fun), np.concatenate([th.ravel(), r.x])
+
+
+def a2_independent(z0, M, lp, K, sched=T_SCHED):
+    """The tempered fit with the overlap penalty off: each component fitted alone (K = 1) through the same stages
+    from its own part of the same start; then the weights only, under the full mixture KL at t = 1."""
+    p = M.shape[1]
+    th = z0[:K * p].reshape(K, p).copy()
+    for k in range(K):
+        zk = np.concatenate([th[k], [0.0]])
+        for t in sched:
+            _, zk = a2_run(zk, M, temper_lp(lp, t), 1)
+        th[k] = zk[:p]
+    return a2_weights(th, np.zeros(K), M, lp, K)
+
+
+def mh_search(lp, M, g0, A, rng, n_steps=2000, visits=None, burn=0):
+    """Search over feature sets: Metropolis-Hastings on p(gamma | y) with single flips (add or drop) and swaps (one
+    included feature exchanged for an excluded one, chosen in proportion to |correlation|). Uses only the exact score
+    of each set it proposes (at battery scale: one small factorisation per set). Returns the scored set indices.
+    visits (check T1 only): array counting the chain's state after each step past burn."""
+    p = M.shape[1]; pw = 2 ** np.arange(p)[::-1]
+    g = g0.astype(int).copy(); cur = lp[int(g @ pw)]; scored = {int(g @ pw)}
+    def pflip(h):
+        s = int(h.sum())
+        return 1.0 if s == 0 or s == p else 0.5
+    for step in range(n_steps):
+        S = np.flatnonzero(g == 1); O = np.flatnonzero(g == 0)
+        pf = pflip(g); g2 = g.copy()
+        if rng.random() < pf:
+            j = int(rng.integers(p)); g2[j] ^= 1
+            lr = np.log(pflip(g2)) - np.log(pf)
+        else:
+            j = int(S[rng.integers(len(S))])
+            w = A[j, O]; w = w / w.sum() if w.sum() > 0 else np.full(len(O), 1.0 / len(O))
+            i = int(rng.choice(len(O), p=w)); l = int(O[i])
+            g2[j] = 0; g2[l] = 1
+            O2 = np.flatnonzero(g2 == 0); w2 = A[l, O2]
+            rev = A[l, j] / w2.sum() if w2.sum() > 0 else 1.0 / len(O2)
+            lr = np.log(rev) - np.log(w[i])                              # same |S| and swap probability both ways
+        idx = int(g2 @ pw); new = lp[idx]; scored.add(idx)
+        if np.log(rng.random()) < new - cur + lr:
+            g, cur = g2, new
+        if visits is not None and step >= burn:
+            visits[int(g @ pw)] += 1
+    return scored
+
+
+def substitute_gaps(lp, M, G):
+    """At the most probable set S*: for each group with exactly one member a in S* and each other member b,
+    both = log p(S* + b) - log p(S*), neither = log p(S* - a) - log p(S*), swap = log p(S* - a + b) - log p(S*).
+    path = cost of the cheaper of 'both' / 'neither', over pairs whose swap is within 3 nats (real alternatives)."""
+    p = M.shape[1]; pw = 2 ** np.arange(p)[::-1]
+    i0 = int(np.argmax(lp)); g = M[i0].astype(int); base = lp[i0]
+    both, neither, path = [], [], []
+    for B in G:
+        inn = [j for j in B if g[j] == 1]
+        if len(inn) != 1:
+            continue
+        a = inn[0]
+        gn = g.copy(); gn[a] = 0; dn = lp[int(gn @ pw)] - base; neither.append(dn)
+        for b in B:
+            if b == a:
+                continue
+            gb = g.copy(); gb[b] = 1; db = lp[int(gb @ pw)] - base; both.append(db)
+            gs = g.copy(); gs[a] = 0; gs[b] = 1; ds = lp[int(gs @ pw)] - base
+            if ds >= -3:
+                path.append(-max(db, dn))
+    med = lambda v: float(np.median(v)) if v else np.nan
+    return dict(gap_both_med=med(both), gap_neither_med=med(neither), gap_path_med=med(path), gap_n_alt=len(path))
+
+
+def run_starts(dataset, seed, K, gsize=3, n_each=5, n_steps=2000):
+    """Sec. 50.81: A2 from six kinds of start (5 each; current fit 1), each kind's best fit read out separately."""
+    Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
+    p = Xs.shape[1]; om = 5 / p
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
+    M = ex["masks"].astype(float); lp = ex["logprob"]; pex = np.exp(lp); pw = 2 ** np.arange(p)[::-1]
+    m = em.ExplicitMixture(Xs, y, K=K, sigma=sigma, tau=TAU, omega=om, seed=seed)
+    m.init_screened(sweeps=30); m.meanfield_multistart(0); m.fit(n_iter=300, S=256)
+    tv = lambda alpha, lw: float(np.mean([0.5 * np.abs(group_probs(alpha, lw, B) - exact_group(ex, B)).sum() for B in G]))
+    def live_mass(alpha, keep_, wt_):
+        sup = {tuple((alpha[k] >= 0.5).astype(int)) for k, w in zip(keep_, wt_) if w >= 0.01}
+        return float(sum(pex[int(np.array(s) @ pw)] for s in sup))
+    def readout(alpha, lw):
+        live, ncopy, dist = copies(alpha, lw, [alpha])
+        keep, wt = merge_identical(lw, [alpha])
+        comps = ";".join(f"{w:.3f}:" + "-".join(map(str, np.flatnonzero(alpha[k] >= 0.5)))
+                         for k, w in sorted(zip(keep, wt), key=lambda x: -x[1]) if w >= 0.01)
+        dup = 1.0 - len({tuple(alpha[k] >= 0.5) for k in range(K)}) / K   # components on an already-used set, unmerged
+        return dict(live=live, copies=ncopy, distinct=dist, tv=tv(alpha, lw), mass=live_mass(alpha, keep, wt),
+                    dup=dup, comps=comps)
+    keepc, wtc = merge_identical(m.lw, [m.alpha, m.mu, m.v])
+    c_live, c_copy, c_dist = copies(m.alpha, m.lw, [m.alpha, m.mu, m.v])
+    row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, exact_n05=int((pex >= 0.05).sum()),
+               topK_mass=float(np.sort(pex)[::-1][:K].sum()), cur_kl_gamma=kl_gamma(m.alpha, m.lw, M, lp),
+               cur_live=c_live, cur_copies=c_copy, cur_distinct=c_dist, cur_tv=tv(m.alpha, m.lw),
+               cur_mass=live_mass(m.alpha, keepc, wtc))
+    row.update(substitute_gaps(lp, M, G))
+    rng = np.random.default_rng((50081, seed, len(dataset), gsize))
+    rand = [np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)]) for _ in range(n_each)]
+    post = []
+    for _ in range(n_each):
+        idx = rng.choice(len(pex), K, p=pex / pex.sum())
+        post.append(np.concatenate([np.where(M[idx] == 1, np.log(9.0), -np.log(9.0)).ravel(), np.zeros(K)]))
+    a = np.clip(m.alpha, 1e-6, 1 - 1e-6)
+    cur = [np.concatenate([np.log(a / (1 - a)).ravel(), np.maximum(m.lw, -39.0)])]
+    A = np.abs(np.nan_to_num(np.corrcoef(Xs, rowvar=False))); np.fill_diagonal(A, 0.0)
+    g0 = (m.alpha[int(np.argmax(m.lw))] >= 0.5).astype(int)
+    srch = []
+    for _ in range(n_each):
+        sc = sorted(mh_search(lp, M, g0, A, rng, n_steps), key=lambda i: -lp[i])[:K]
+        sc += [sc[0]] * (K - len(sc))
+        srch.append(np.concatenate([np.where(M[sc] == 1, np.log(9.0), -np.log(9.0)).ravel(), np.zeros(K)]))
+    arms = dict(random=(rand, lambda z: a2_run(z, M, lp, K)), tempered=(rand, lambda z: a2_tempered(z, M, lp, K)),
+                indep=(rand, lambda z: a2_independent(z, M, lp, K)), search=(srch, lambda z: a2_run(z, M, lp, K)),
+                current=(cur, lambda z: a2_run(z, M, lp, K)), posterior=(post, lambda z: a2_run(z, M, lp, K)))
+    for name, (zs, fit) in arms.items():
+        t0 = time.perf_counter()
+        res = [fit(z) for z in zs]
+        F, z = min(res, key=lambda r: r[0])
+        th = z[:K * p].reshape(K, p); ph = z[K * p:]
+        al, lw2 = 1 / (1 + np.exp(-th)), ph - logsumexp(ph)
+        row[f"{name}_kl"] = F
+        row[f"{name}_kl_starts"] = ";".join(f"{r[0]:.4f}" for r in res)
+        row.update({f"{name}_{k}": v for k, v in readout(al, lw2).items()})
+        row[f"{name}_sec"] = time.perf_counter() - t0
+    return row
+
+
+def starts_checks():
+    """T1: the search's Metropolis-Hastings acceptance is correct (long-run visit frequencies match the exact
+    posterior on a 9-feature design, total variation < 0.05). T2: the last tempering stage is the untempered target
+    (temper_lp(lp, 1) = lp). T3: the independent fit equals K separate single-component fits plus a weights-only fit
+    (objective with the weights' gradient zero at the end)."""
+    ok = {}
+    Xs, y, sigma, G, cols, _ = design("diabetes", 1)
+    Xs, G = Xs[:, :9], G[:3]
+    ex = em.exact_posterior(Xs, y, sigma, TAU, 5 / 9)
+    M = ex["masks"].astype(float); lp = ex["logprob"]; p = 9; pw = 2 ** np.arange(p)[::-1]
+    A = np.abs(np.corrcoef(Xs, rowvar=False)); np.fill_diagonal(A, 0.0)
+    cnt = np.zeros(len(lp))
+    mh_search(lp, M, np.zeros(p, int), A, np.random.default_rng(1), 200000, visits=cnt, burn=2000)
+    tvd = 0.5 * float(np.abs(cnt / cnt.sum() - np.exp(lp)).sum())
+    ok["T1"] = tvd < 0.05
+    print(f"T1 search acceptance: visit frequencies vs exact posterior, total variation {tvd:.3f} (< 0.05) -> "
+          f"{'pass' if ok['T1'] else 'FAIL'}")
+    d = float(np.max(np.abs(temper_lp(lp, 1.0) - lp)))
+    ok["T2"] = d < 1e-10
+    print(f"T2 temper_lp(lp, 1) = lp: max |diff| {d:.1e} -> {'pass' if ok['T2'] else 'FAIL'}")
+    K = 3; z0 = np.concatenate([np.random.default_rng(3).normal(0, 2, K * p), np.zeros(K)])
+    F, z = a2_independent(z0, M, lp, K)
+    gph = a2_obj(z, M, lp, K)[1][K * p:]
+    th = z[:K * p].reshape(K, p); sep = []
+    for k in range(K):
+        zk = np.concatenate([z0[k * p:(k + 1) * p], [0.0]])
+        for t in T_SCHED:
+            _, zk = a2_run(zk, M, temper_lp(lp, t), 1)
+        sep.append(float(np.max(np.abs(zk[:p] - th[k]))))
+    ok["T3"] = max(sep) < 1e-12 and float(np.max(np.abs(gph))) < 1e-5 and abs(F - a2_obj(z, M, lp, K)[0]) < 1e-12
+    print(f"T3 independent fit: components vs separate fits max |diff| {max(sep):.1e}; weights' gradient "
+          f"{float(np.max(np.abs(gph))):.1e} -> {'pass' if ok['T3'] else 'FAIL'}")
+    print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
 
 
 # ------------------------------------------------------------------------------------------------ readout
@@ -261,12 +464,26 @@ def main():
     ap.add_argument("--K", type=int, default=K_DEF)
     ap.add_argument("--group-size", dest="gsize", type=int, default=3, help="sec. 50.79: 4 -> 20 features")
     ap.add_argument("--n-starts", dest="n_starts", type=int, default=20, help="sec. 50.79: 10 (5 random, 4 posterior, 1 current)")
+    ap.add_argument("--starts", action="store_true", help="sec. 50.81: six kinds of start, 5 each")
+    ap.add_argument("--starts-check", dest="starts_check", action="store_true", help="sec. 50.81 checks T1-T3")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.check:
         checks(); return
+    if a.starts_check:
+        starts_checks(); return
     rows = []
     for s in a.seeds:
+        if a.starts:
+            r = run_starts(a.dataset, s, a.K, a.gsize)
+            rows.append(r)
+            print(f"{a.dataset} seed {s} K {a.K} p {r['p']}: " + " | ".join(
+                f"{n} {r[n + '_kl']:.3f} c{r[n + '_copies']}/{r[n + '_live']} {r[n + '_sec']:.0f}s"
+                for n in ("random", "tempered", "indep", "search", "current", "posterior")), flush=True)
+            with open(a.out, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                w.writeheader(); w.writerows(rows)
+            continue
         r = run_one(a.dataset, s, a.K, a.gsize, a.n_starts)
         rows.append(r)
         print(f"{a.dataset} seed {s}: current live {r['cur_live']} copies {r['cur_copies']} tv {r['cur_tv']:.3f} "

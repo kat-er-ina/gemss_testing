@@ -116,8 +116,58 @@ def big(path):
         print(f"  K {r.K} {r.dataset} {r.seed} (sets >= 0.05: {r.exact_n05})\n    current: {r.cur_comps}\n    A2:      {r.a2_comps}")
 
 
+ARMS = ("random", "tempered", "indep", "search", "current", "posterior")
+
+
+def starts(paths):
+    """Sec. 50.81 (rules fixed there), for tempered and search separately: (1) best KL within 0.02 nats of the overall
+    best (lowest over the six kinds) in >= 80 % of fits; per design size and K: (2) copies <= 5 % of live components in
+    designs with >= K exact sets of probability >= 0.05, (3) group distance below the current family's in both
+    datasets. PASS if all hold."""
+    d = pd.concat([pd.read_csv(f) for p in paths for f in sorted(glob.glob(os.path.join(p, "A2S_*.csv")))],
+                  ignore_index=True)
+    print("fits", len(d), d.groupby(["gsize", "K"]).size().to_dict())
+    best = d[[f"{a}_kl" for a in ARMS]].min(axis=1)
+    pd.set_option("display.width", 250)
+    verdict = {}
+    for a in ARMS:
+        gap = d[f"{a}_kl"] - best
+        w002 = float((gap <= 0.02).mean())
+        r1 = w002 >= 0.80
+        cells = []
+        for (gs, K), g in d.groupby(["gsize", "K"]):
+            s = g[g.exact_n05 >= K]
+            sh = s[f"{a}_copies"].sum() / max(s[f"{a}_live"].sum(), 1)
+            tv = g.groupby("dataset").agg(cur=("cur_tv", "mean"), arm=(f"{a}_tv", "mean"))
+            c3 = bool((tv.arm < tv.cur).all() and len(tv) == 2)
+            cells.append(dict(features=5 * gs, K=K, qualifying=len(s), copies=f"{s[f'{a}_copies'].sum()}/{s[f'{a}_live'].sum()}",
+                              copy_share=sh, r2=sh <= 0.05, tv_cur=";".join(f"{v:.4f}" for v in tv.cur),
+                              tv_arm=";".join(f"{v:.4f}" for v in tv.arm), r3=c3,
+                              within002=float((gap[g.index] <= 0.02).mean()), mean_gap=float(gap[g.index].mean()),
+                              dup=float(g[f"{a}_dup"].mean()), mass_share=float((s[f"{a}_mass"] / s.topK_mass).mean())
+                              if len(s) else np.nan))
+        c = pd.DataFrame(cells)
+        ok = r1 and bool(c.r2.all()) and bool(c.r3.all())
+        tag = "" if a in ("tempered", "search") else "  [diagnostic, no rule]"
+        print(f"\n== {a}{tag}: within 0.02 nats of the best in {w002:.0%} of fits (>= 80 %) -> {'pass' if r1 else 'FAIL'}; "
+              f"mean gap {gap.mean():.4f}; median seconds {d[f'{a}_sec'].median():.0f}")
+        print(c.round(4).to_string(index=False))
+        print(f"   rules 2-3 in every cell -> {'pass' if c.r2.all() and c.r3.all() else 'FAIL'}; overall -> {'PASS' if ok else 'FAIL'}")
+        if a in ("tempered", "search"):
+            verdict[a] = ok
+    print("\nVERDICT", {k: ("PASS" if v else "FAIL") for k, v in verdict.items()})
+    print("\nbest kind of start per fit:", d[[f"{a}_kl" for a in ARMS]].idxmin(axis=1).str.replace("_kl", "").value_counts().to_dict())
+    print("\nsubstitute gaps at the most probable set (median over designs; nats; path = cheaper of both/neither for "
+          "substitutes within 3 nats of a swap):")
+    print(d.groupby("gsize")[["gap_both_med", "gap_neither_med", "gap_path_med", "gap_n_alt"]].median().round(2).to_string())
+    print("\nduplicated components before merging (mean share of K): tempered "
+          f"{d.tempered_dup.mean():.2f}, independent {d.indep_dup.mean():.2f}, random {d.random_dup.mean():.2f}")
+
+
 if __name__ == "__main__":
-    if "--big" in sys.argv:
+    if "--starts" in sys.argv:
+        starts([x for x in sys.argv[1:] if x != "--starts"])
+    elif "--big" in sys.argv:
         big([x for x in sys.argv[1:] if x != "--big"][0])
     elif "--scarce" in sys.argv:
         scarce([x for x in sys.argv[1:] if x != "--scarce"][0])
