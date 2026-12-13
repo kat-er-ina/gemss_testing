@@ -17,6 +17,10 @@ Sec. 50.79 adds --group-size (4: 20 features) and --n-starts (10: 5 random, 4 po
 Sec. 50.81 adds --starts (six kinds of start, 5 each: random; tempered, stages t 0.1 ... 1 on p(gamma | y)^t; the
          tempered fit with the overlap penalty off; a search over feature sets; the current fit (1); exact-posterior
          draws), each kind's best fit read out separately, and --starts-check (T1-T3).
+Sec. 50.83 adds --adaptive (the tempering schedule chosen by a rule: from t 0.1, each step the largest that moves the
+         target by <= 0.05 nats as seen from the current fit; two paths, whole posterior and prior x likelihood^t;
+         same five random vectors as sec. 50.81; --fine adds 0.01-nats arms, --arms picks arms) and --adaptive-check
+         (A1-A3). Per-stage record in a .json beside the CSV.
 Sec. 50.76 adds K (scarce components: 2, 3, 4) and per design: count of feature sets with exact probability >= 0.05,
          exact probability of the distinct supports of the live components (current, A2), and the top-K probability.
 """
@@ -310,6 +314,174 @@ def starts_checks():
     print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
 
 
+# ------------------------------------------------------------------------------------------------ sec. 50.83: rule-based schedule
+T0, STEP_NATS, MAX_STAGES = 0.1, 0.05, 200      # start temperature (kept from sec. 50.81), allowed change per stage
+
+
+def log_q(z, M, K):
+    """log q(gamma) of the A2 mixture on every enumerated set."""
+    p = M.shape[1]
+    th = z[:K * p].reshape(K, p); ph = z[K * p:]
+    la, l1a = -np.logaddexp(0, -th), -np.logaddexp(0, th)
+    return logsumexp(M @ la.T + (1 - M) @ l1a.T + (ph - logsumexp(ph)), axis=1)
+
+
+def reweight_kl(lq, ell, d):
+    """KL(q_d || q) in nats, q_d proportional to q exp(d ell): how far the next target moves the fit, seen from q."""
+    a = d * ell
+    lz = logsumexp(lq + a)
+    return float(np.exp(lq + a - lz) @ a - lz)
+
+
+def next_t(lq, ell, t, nats=STEP_NATS):
+    """Largest step d <= 1 - t with reweight_kl <= nats (bisection; the KL rises with d). Returns t + d."""
+    ell = ell - np.exp(lq) @ ell                                           # centring: the KL is unchanged, rounding safer
+    hi = 1.0 - t
+    if reweight_kl(lq, ell, hi) <= nats:
+        return 1.0
+    lo = 0.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if reweight_kl(lq, ell, mid) <= nats:
+            lo = mid
+        else:
+            hi = mid
+    return t + lo
+
+
+def temper_path(lp, M, om, kind):
+    """'whole': target p(gamma | y)^t (prior included, as sec. 50.81); 'lik': prior x likelihood^t (prior kept).
+    Returns target(t) (normalised log-probabilities) and ell = d log target / dt up to a constant."""
+    if kind == "whole":
+        return (lambda t: temper_lp(lp, t)), lp
+    s = M.sum(1); lpr = s * np.log(om) + (M.shape[1] - s) * np.log1p(-om)
+    ll = lp - lpr
+    def tgt(t):
+        a = lpr + t * ll
+        return a - logsumexp(a)
+    return tgt, ll
+
+
+def stage_record(z, M, K, G, t, F):
+    """Per stage: t, KL to that stage's target, distinct live sets, weight on sets holding two members of one group."""
+    p = M.shape[1]
+    th = z[:K * p].reshape(K, p); ph = z[K * p:]
+    al, lw = 1 / (1 + np.exp(-th)), ph - logsumexp(ph)
+    _, _, dist = copies(al, lw, [al])
+    S = al >= 0.5
+    both = float(sum(np.exp(lw[k]) for k in range(K) if any(S[k, B].sum() >= 2 for B in G)))
+    return dict(t=round(float(t), 6), F=round(F, 6), distinct=int(dist), both=round(both, 4))
+
+
+def a2_adaptive(z0, M, lp, K, tgt, ell, G, nats=STEP_NATS, t0=T0, max_stages=MAX_STAGES):
+    """Joint A2 fit along the path, each step the largest that moves the target by <= nats as seen from the current
+    fit (warm-started). Returns KL to p(gamma | y) at t = 1, z, the per-stage record, and whether the cap was hit."""
+    t, z, traj, capped = t0, z0, [], False
+    while True:
+        F, z = a2_run(z, M, tgt(t), K)
+        traj.append(stage_record(z, M, K, G, t, F))
+        if t >= 1.0:
+            break
+        if len(traj) >= max_stages - 1:
+            t, capped = 1.0, True
+            continue
+        t = next_t(log_q(z, M, K), ell, t, nats)
+    return a2_obj(z, M, lp, K)[0], z, traj, capped
+
+
+def run_adaptive(dataset, seed, K, gsize=3, fine=False, n_each=5, only=None):
+    """Sec. 50.83: the rule-based schedule on both paths, from the same five random vectors as sec. 50.81."""
+    Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
+    p = Xs.shape[1]; om = 5 / p
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
+    M = ex["masks"].astype(float); lp = ex["logprob"]; pex = np.exp(lp); pw = 2 ** np.arange(p)[::-1]
+    rng = np.random.default_rng((50081, seed, len(dataset), gsize))            # as run_starts: the random vectors first
+    rand = [np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)]) for _ in range(n_each)]
+    tv = lambda alpha, lw: float(np.mean([0.5 * np.abs(group_probs(alpha, lw, B) - exact_group(ex, B)).sum() for B in G]))
+    def readout(alpha, lw):                                                     # as run_starts
+        live, ncopy, dist = copies(alpha, lw, [alpha])
+        keep, wt = merge_identical(lw, [alpha])
+        comps = ";".join(f"{w:.3f}:" + "-".join(map(str, np.flatnonzero(alpha[k] >= 0.5)))
+                         for k, w in sorted(zip(keep, wt), key=lambda x: -x[1]) if w >= 0.01)
+        sup = {tuple((alpha[k] >= 0.5).astype(int)) for k, w in zip(keep, wt) if w >= 0.01}
+        dup = 1.0 - len({tuple(alpha[k] >= 0.5) for k in range(K)}) / K
+        return dict(live=live, copies=ncopy, distinct=dist, tv=tv(alpha, lw),
+                    mass=float(sum(pex[int(np.array(s) @ pw)] for s in sup)), dup=dup, comps=comps)
+    row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, exact_n05=int((pex >= 0.05).sum()),
+               topK_mass=float(np.sort(pex)[::-1][:K].sum()))
+    arms = [("whole", "whole", STEP_NATS), ("lik", "lik", STEP_NATS)]
+    if fine:
+        arms += [("whole_fine", "whole", 0.01), ("lik_fine", "lik", 0.01)]
+    if only:
+        arms = [x for x in arms if x[0] in only]
+    trajs = {}
+    for name, kind, nats in arms:
+        tgt, ell = temper_path(lp, M, om, kind)
+        t0 = time.perf_counter()
+        res = [a2_adaptive(z, M, lp, K, tgt, ell, G, nats) for z in rand]
+        F, z, traj, _ = min(res, key=lambda r: r[0])
+        th = z[:K * p].reshape(K, p); ph = z[K * p:]
+        al, lw2 = 1 / (1 + np.exp(-th)), ph - logsumexp(ph)
+        row[f"{name}_kl"] = F
+        row[f"{name}_kl_starts"] = ";".join(f"{r[0]:.4f}" for r in res)
+        row.update({f"{name}_{k}": v for k, v in readout(al, lw2).items()})
+        row[f"{name}_both"] = traj[-1]["both"]
+        row[f"{name}_stages"] = ";".join(str(len(r[2])) for r in res)
+        row[f"{name}_capped"] = int(sum(r[3] for r in res))
+        row[f"{name}_sec"] = time.perf_counter() - t0
+        trajs[name] = [r[2] for r in res]
+    return row, trajs
+
+
+def adaptive_checks(ref_csv):
+    """A1: the step rule. The KL computed by reweight_kl equals a direct computation, the chosen step meets the
+    allowed change exactly (or reaches t = 1 within it), and for small steps the KL is half the step squared times the
+    variance under the fit. A2: both paths end at the untempered target. A3: the five random vectors and the
+    hand schedule reproduce sec. 50.81's tempered fits (diabetes 1, 15 features, K 2, from ref_csv)."""
+    import pandas as pd
+    ok = {}
+    Xs, y, sigma, G, cols, _ = design("diabetes", 1)
+    Xs, G = Xs[:, :9], G[:3]
+    om = 5 / 9
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
+    M = ex["masks"].astype(float); lp = ex["logprob"]; p, K = 9, 3
+    z = np.concatenate([np.random.default_rng(4).normal(0, 2, K * p), np.random.default_rng(5).normal(0, 1, K)])
+    lq = log_q(z, M, K); q = np.exp(lq)
+    errs, hits, ratios = [], [], []
+    for kind in ("whole", "lik"):
+        tgt, ell = temper_path(lp, M, om, kind)
+        for d in (1e-3, 0.02, 0.2):
+            qd = q * np.exp(d * (ell - ell.max())); qd /= qd.sum()
+            direct = float(np.sum(qd[qd > 0] * (np.log(qd[qd > 0]) - lq[qd > 0])))
+            errs.append(abs(direct - reweight_kl(lq, ell - q @ ell, d)))
+        for t in (0.1, 0.3, 0.6):
+            t2 = next_t(lq, ell, t, STEP_NATS)
+            kl = reweight_kl(lq, ell - q @ ell, t2 - t)
+            hits.append(abs(kl - STEP_NATS) if t2 < 1.0 else max(0.0, kl - STEP_NATS))
+        var = float(q @ (ell - q @ ell) ** 2); d = 1e-5
+        ratios.append(reweight_kl(lq, ell - q @ ell, d) / (0.5 * d * d * var))
+    ok["A1"] = max(errs) < 1e-9 and max(hits) < 1e-9 and max(abs(r - 1) for r in ratios) < 1e-2
+    print(f"A1 step rule: KL vs direct max |diff| {max(errs):.1e}; chosen step vs allowed change max |diff| "
+          f"{max(hits):.1e}; small-step KL / (step^2 var / 2) {', '.join(f'{r:.4f}' for r in ratios)} -> "
+          f"{'pass' if ok['A1'] else 'FAIL'}")
+    dmax = max(float(np.max(np.abs(temper_path(lp, M, om, k)[0](1.0) - lp))) for k in ("whole", "lik"))
+    ok["A2"] = dmax < 1e-10
+    print(f"A2 both paths at t = 1 equal the target: max |diff| {dmax:.1e} -> {'pass' if ok['A2'] else 'FAIL'}")
+    ref = pd.read_csv(ref_csv)
+    ref = ref[(ref.dataset == "diabetes") & (ref.seed == 1)].iloc[0]
+    Xs, y, sigma, G, cols, _ = design("diabetes", 1, 3)
+    p = Xs.shape[1]; om = 5 / p; K = int(ref.K)
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
+    M = ex["masks"].astype(float); lp = ex["logprob"]
+    rng = np.random.default_rng((50081, 1, len("diabetes"), 3))
+    rand = [np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)]) for _ in range(5)]
+    got = ";".join(f"{a2_tempered(z, M, lp, K)[0]:.4f}" for z in rand)
+    ok["A3"] = got == ref.tempered_kl_starts
+    print(f"A3 sec. 50.81 tempered fits reproduced (K {K}): {got} vs {ref.tempered_kl_starts} -> "
+          f"{'pass' if ok['A3'] else 'FAIL'}")
+    print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
+
+
 # ------------------------------------------------------------------------------------------------ readout
 def merge_identical(lw, params):
     """params: list of (K, p) arrays; components equal in all within 0.01 are merged (weights summed, heavier kept)."""
@@ -466,13 +638,35 @@ def main():
     ap.add_argument("--n-starts", dest="n_starts", type=int, default=20, help="sec. 50.79: 10 (5 random, 4 posterior, 1 current)")
     ap.add_argument("--starts", action="store_true", help="sec. 50.81: six kinds of start, 5 each")
     ap.add_argument("--starts-check", dest="starts_check", action="store_true", help="sec. 50.81 checks T1-T3")
+    ap.add_argument("--adaptive", action="store_true", help="sec. 50.83: rule-based schedule, whole and lik paths")
+    ap.add_argument("--fine", action="store_true", help="sec. 50.83: also the 0.01-nats arms (15 features)")
+    ap.add_argument("--arms", nargs="+", help="sec. 50.83: run only these arms (whole, lik, whole_fine, lik_fine)")
+    ap.add_argument("--adaptive-check", dest="adaptive_check", metavar="REF_CSV",
+                    help="sec. 50.83 checks A1-A3 (REF_CSV: sec. 50.81 A2S_g3_K2_diabetes.csv)")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.check:
         checks(); return
     if a.starts_check:
         starts_checks(); return
+    if a.adaptive_check:
+        adaptive_checks(a.adaptive_check); return
     rows = []
+    if a.adaptive:
+        import json
+        trajs = {}
+        for s in a.seeds:
+            r, tr = run_adaptive(a.dataset, s, a.K, a.gsize, a.fine, only=a.arms)
+            rows.append(r); trajs[str(s)] = tr
+            print(f"{a.dataset} seed {s} K {a.K} p {r['p']}: " + " | ".join(
+                f"{n} {r[n + '_kl']:.3f} c{r[n + '_copies']}/{r[n + '_live']} stages {r[n + '_stages']} "
+                f"{r[n + '_sec']:.0f}s" for n in tr), flush=True)
+            with open(a.out, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                w.writeheader(); w.writerows(rows)
+            with open(a.out[:-4] + ".json", "w") as f:
+                json.dump(trajs, f)
+        return
     for s in a.seeds:
         if a.starts:
             r = run_starts(a.dataset, s, a.K, a.gsize)

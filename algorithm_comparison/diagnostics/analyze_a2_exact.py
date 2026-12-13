@@ -1,6 +1,8 @@
 """Scores plan sec. 50.74 (rules fixed there). Usage: analyze_a2_exact.py <dir with A2_*.csv>
 Sec. 50.76 (scarce components): analyze_a2_exact.py --scarce <dir with A2_K{2,3,4}_*.csv>
-Sec. 50.79 (20 features): analyze_a2_exact.py --big <dir with A2_K*_*_s*.csv>"""
+Sec. 50.79 (20 features): analyze_a2_exact.py --big <dir with A2_K*_*_s*.csv>
+Sec. 50.81 (starts): analyze_a2_exact.py --starts <dirs with A2S_*.csv>
+Sec. 50.83 (rule-based schedule): analyze_a2_exact.py --adaptive <dirs with A2S_*.csv, A2A_*.csv and A2A_*.json>"""
 import glob, os, sys
 import numpy as np, pandas as pd
 
@@ -164,8 +166,112 @@ def starts(paths):
           f"{d.tempered_dup.mean():.2f}, independent {d.indep_dup.mean():.2f}, random {d.random_dup.mean():.2f}")
 
 
+NEW, FINE = ("whole", "lik"), ("whole_fine", "lik_fine")
+
+
+def _sets(comps):
+    out = {}
+    for c in str(comps).split(";"):
+        if ":" in c:
+            w, s = c.split(":"); out[s] = out.get(s, 0.0) + float(w)
+    return out
+
+
+def _both(comps, gs):
+    """Weight on live sets holding two members of one group (groups = consecutive blocks of gs features)."""
+    tot = 0.0
+    for s, w in _sets(comps).items():
+        g = [int(x) // gs for x in s.split("-")] if s else []
+        tot += w if len(g) != len(set(g)) else 0.0
+    return tot
+
+
+def adaptive(paths):
+    """Sec. 50.83 (rules fixed there), for whole and lik separately: (1) best KL within 0.02 nats of the overall best
+    (lowest over the six kinds of sec. 50.81 and the two new arms) in >= 80 % of fits; (3) per design size and K: group
+    distance below the current family's in both datasets. PASS if both hold. Copies (rule 2) reported, no gate."""
+    import json
+    files = lambda pat: [f for p in paths for f in sorted(glob.glob(os.path.join(p, pat)))]
+    old = pd.concat([pd.read_csv(f) for f in files("A2S_*.csv")], ignore_index=True)
+    key = ["dataset", "seed", "gsize", "K"]
+    new = pd.concat([pd.read_csv(f) for f in files("A2A_*.csv")], ignore_index=True)
+    new = new.groupby(key, as_index=False).first()                     # one arm per file on RCI: combine per fit
+    d = new.merge(old[key + ["cur_tv"] + [f"{a}_{c}" for a in ARMS for c in ("kl", "comps")]], on=key, how="left",
+                  validate="1:1")
+    print("fits", len(d), d.groupby(["gsize", "K"]).size().to_dict(), "| without a sec. 50.81 row:",
+          int(d.cur_tv.isna().sum()))
+    allk = [f"{a}_kl" for a in ARMS + NEW]
+    best = d[allk].min(axis=1)
+    win = d[allk].idxmin(axis=1).str[:-3]
+    best_comps = pd.Series([d.at[i, f"{w}_comps"] for i, w in win.items()], index=d.index)
+    tr = {}
+    for f in files("A2A_*.json"):
+        b = os.path.basename(f)[:-5].split("_")                          # A2A_g<gs>_K<K>_<dataset>[_s<seed>]
+        for s, arms in json.load(open(f)).items():
+            tr.setdefault((b[3], int(s), int(b[1][1:]), int(b[2][1:])), {}).update(arms)
+    pd.set_option("display.width", 250)
+    verdict = {}
+    for a in NEW + FINE:
+        if f"{a}_kl" not in d:
+            continue
+        sub = d[d[f"{a}_kl"].notna()]
+        gap = sub[f"{a}_kl"] - best[sub.index]
+        w002 = float((gap <= 0.02).mean()); r1 = w002 >= 0.80
+        cells = []
+        for (gs, K), g in sub.groupby(["gsize", "K"]):
+            s = g[g.exact_n05 >= K]
+            tv = g.groupby("dataset").agg(cur=("cur_tv", "mean"), arm=(f"{a}_tv", "mean"))
+            stg = np.concatenate([np.array(str(x).split(";"), int) for x in g[f"{a}_stages"]])
+            cells.append(dict(features=5 * gs, K=K, within002=float((gap[g.index] <= 0.02).mean()),
+                              mean_gap=float(gap[g.index].mean()), tv_cur=";".join(f"{v:.4f}" for v in tv.cur),
+                              tv_arm=";".join(f"{v:.4f}" for v in tv.arm),
+                              r3=bool((tv.arm < tv.cur).all() and len(tv) == 2),
+                              copies=f"{s[f'{a}_copies'].sum()}/{s[f'{a}_live'].sum()}",
+                              copy_share=s[f"{a}_copies"].sum() / max(s[f"{a}_live"].sum(), 1),
+                              stages_med=float(np.median(stg)), stages_max=int(stg.max()),
+                              capped=int(g[f"{a}_capped"].sum()), both=float(g[f"{a}_both"].mean()),
+                              sec_med=float(g[f"{a}_sec"].median())))
+        c = pd.DataFrame(cells)
+        ok = r1 and bool(c.r3.all())
+        tag = "" if a in NEW else "  [diagnostic, 0.01 nats per stage; no rule]"
+        print(f"\n== {a}{tag}: within 0.02 nats of the best in {w002:.0%} of {len(sub)} fits (>= 80 %) -> "
+              f"{'pass' if r1 else 'FAIL'}; mean gap {gap.mean():.4f}")
+        print(c.round(4).to_string(index=False))
+        print(f"   rule 3 in every cell -> {'pass' if c.r3.all() else 'FAIL'}; overall -> {'PASS' if ok else 'FAIL'}"
+              f"   (copies = rule 2, monitored: {c.copy_share.gt(0.05).sum()} cells above 5 %)")
+        if a in NEW:
+            verdict[a] = ok
+        miss = gap > 0.02
+        if miss.any():
+            lt = np.array([len(_sets(x)) for x in sub[f"{a}_comps"]]); lb = np.array([len(_sets(x)) for x in best_comps[sub.index]])
+            bt = np.array([_both(x, gs) for x, gs in zip(sub[f"{a}_comps"], sub.gsize)])
+            bb = np.array([_both(x, gs) for x, gs in zip(best_comps[sub.index], sub.gsize)])
+            m = miss.values
+            print(f"   misses {m.sum()}: gap median {gap[miss].median():.3f}, max {gap[miss].max():.3f}; fewer live sets "
+                  f"than the best {int((lt < lb)[m].sum())}; weight on 'both' sets {bt[m].mean():.2f} (best {bb[m].mean():.2f})")
+        rows = []
+        for i in sub.index:
+            k = (d.at[i, "dataset"], int(d.at[i, "seed"]), int(d.at[i, "gsize"]), int(d.at[i, "K"]))
+            if k not in tr or a not in tr[k]:
+                continue
+            ks = [float(x) for x in str(d.at[i, f"{a}_kl_starts"]).split(";")]
+            tj = tr[k][a][int(np.argmin(ks))]
+            mid = min(tj, key=lambda r: abs(r["t"] - 0.5))
+            rows.append(dict(miss=bool(gap[i] > 0.02), d0=tj[0]["distinct"], dmid=mid["distinct"], d1=tj[-1]["distinct"],
+                             b0=tj[0]["both"], bmid=mid["both"], b1=tj[-1]["both"]))
+        if rows:
+            print("   best start's path (mean): distinct live sets at t 0.1 / ~0.5 / 1 and weight on 'both' sets")
+            print(pd.DataFrame(rows).groupby("miss").mean().round(2).to_string())
+    print("\nVERDICT", {k: ("PASS" if v else "FAIL") for k, v in verdict.items()})
+    hand = d.tempered_kl - best
+    print(f"\nhand schedule (sec. 50.81) against the same best: within 0.02 nats in {(hand <= 0.02).mean():.0%}")
+    print("best kind of start per fit:", win.value_counts().to_dict())
+
+
 if __name__ == "__main__":
-    if "--starts" in sys.argv:
+    if "--adaptive" in sys.argv:
+        adaptive([x for x in sys.argv[1:] if x != "--adaptive"])
+    elif "--starts" in sys.argv:
         starts([x for x in sys.argv[1:] if x != "--starts"])
     elif "--big" in sys.argv:
         big([x for x in sys.argv[1:] if x != "--big"][0])
