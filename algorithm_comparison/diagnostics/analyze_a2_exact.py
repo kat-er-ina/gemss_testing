@@ -5,7 +5,8 @@ Sec. 50.81 (starts): analyze_a2_exact.py --starts <dirs with A2S_*.csv>
 Sec. 50.83 (rule-based schedule): analyze_a2_exact.py --adaptive <dirs with A2S_*.csv, A2A_*.csv and A2A_*.json>
 Sec. 50.85 (start temperature, search starts): analyze_a2_exact.py --fw <dirs with A2S_*, A2A_*, A2F_* files>
 Sec. 50.87 (confirmatory run): analyze_a2_exact.py --confirm <dirs with A2S_*, A2A_*, A2F_* files>
-Sec. 50.88 (early stopping per temperature): analyze_a2_exact.py --early <the same dirs, with A2FB_* counts>"""
+Sec. 50.88 (early stopping per temperature): analyze_a2_exact.py --early <the same dirs, with A2FB_* counts>
+Sec. 50.89 (early4 at 20 features): analyze_a2_exact.py --early20 <dirs with A2S_*, A2A_*, A2F_* files>"""
 import glob, os, sys
 import numpy as np, pandas as pd
 
@@ -354,17 +355,11 @@ def fw(paths):
     print("\nVERDICT", {k: ("confirmatory run" if v else "no") for k, v in verdict.items()})
 
 
-def confirm(paths):
-    """Sec. 50.87 (rules fixed there), for repair and brep separately. Gate: (1) on the 60 fits at 20 features, best KL
-    within 0.02 nats of the overall best in >= 48; (3) group distance below the current family's in both datasets, in
-    every (features, K) cell. Reported line: >= 54 of the 60. Copies reported. The 15-feature fits are scored apart."""
-    import json
-    files = lambda pat: [f for p in paths for f in sorted(glob.glob(os.path.join(p, pat)))]
+def _join(f_, arms):
+    """One row per fit: joins the parts of each arm when its starts were split over jobs (lowest KL read out)."""
     key = ["dataset", "seed", "gsize", "K"]
-    read = lambda pat: pd.concat([pd.read_csv(f) for f in files(pat)], ignore_index=True)
-    f_ = read("A2F_*.csv")
     out = None
-    for a in FW + ("brep",):                                             # join the parts of a fit (starts split over jobs)
+    for a in arms:                                             # join the parts of a fit (starts split over jobs)
         if f"{a}_kl" not in f_:
             continue
         x = f_[f_[f"{a}_kl"].notna()].copy()
@@ -384,6 +379,19 @@ def confirm(paths):
             rows.append(dict(zip(key, k), exact_n05=g.exact_n05.iloc[0], **r))
         y = pd.DataFrame(rows)
         out = y if out is None else out.merge(y.drop(columns="exact_n05"), on=key, how="outer", validate="1:1")
+    return out
+
+
+def confirm(paths):
+    """Sec. 50.87 (rules fixed there), for repair and brep separately. Gate: (1) on the 60 fits at 20 features, best KL
+    within 0.02 nats of the overall best in >= 48; (3) group distance below the current family's in both datasets, in
+    every (features, K) cell. Reported line: >= 54 of the 60. Copies reported. The 15-feature fits are scored apart."""
+    import json
+    files = lambda pat: [f for p in paths for f in sorted(glob.glob(os.path.join(p, pat)))]
+    key = ["dataset", "seed", "gsize", "K"]
+    read = lambda pat: pd.concat([pd.read_csv(f) for f in files(pat)], ignore_index=True)
+    f_ = read("A2F_*.csv")
+    out = _join(f_, FW + ("brep",))
     old = read("A2S_*.csv"); ad = read("A2A_*.csv").groupby(key, as_index=False).first()
     cols = lambda arms: [f"{a}_{c}" for a in arms for c in ("kl", "kl_starts", "comps", "tv", "copies", "live", "sec")]
     d = out.merge(old[key + ["cur_tv"] + cols(ARMS)], on=key, how="left", validate="1:1")
@@ -506,8 +514,55 @@ def early(paths, gsize=3, need=56):
     print("\nVERDICT", {a: ("PASS" if v else "FAIL") for a, v in verdict.items()})
 
 
+def early20(paths):
+    """Sec. 50.89 (rule fixed there): early4 at 20 features, against sec. 50.87's exact repair arm. PASS if within 0.02
+    nats of the overall best (all arms run on these fits) in >= 54 of 60 and in at most 2 fits fewer than the exact
+    repair. Time per start (same cluster) reported, no gate."""
+    import json
+    files = lambda pat: [f for p in paths for f in sorted(glob.glob(os.path.join(p, pat)))]
+    key = ["dataset", "seed", "gsize", "K"]
+    read = lambda pat: pd.concat([pd.read_csv(f) for f in files(pat)], ignore_index=True).query("gsize == 4")
+    d = _join(read("A2F_*.csv"), ("repair", "brep", "early4"))
+    d = d.merge(read("A2S_*.csv")[key + ["cur_tv"] + [f"{a}_kl" for a in ARMS]], on=key, how="left", validate="1:1")
+    d = d.merge(read("A2A_*.csv").groupby(key, as_index=False).first()[key + [f"{a}_kl" for a in NEW] + ["whole_tv"]],
+                on=key, how="left", validate="1:1")
+    arms = ("early4", "repair", "brep") + NEW + ARMS
+    best = d[[f"{a}_kl" for a in arms]].min(axis=1)
+    hit = {a: d[f"{a}_kl"] - best <= 0.02 for a in arms}
+    print("fits", len(d), d.groupby("K").size().to_dict(), "| complete per arm",
+          {a: int(d[f"{a}_kl"].notna().sum()) for a in ("early4", "repair", "brep")})
+    rows = []
+    for a in ("early4", "repair", "brep", "whole"):
+        rows.append(dict(arm=a, hits=int(hit[a].sum()), **{f"K{K}": int(hit[a][g.index].sum()) for K, g in d.groupby("K")},
+                         mean_gap=float((d[f"{a}_kl"] - best).mean()), tv=float(d[f"{a}_tv"].mean())))
+    print(pd.DataFrame(rows).round(4).to_string(index=False))
+    sec = {}
+    for f in files("A2F_g4_*.json"):
+        b = os.path.basename(f)[:-5].split("_")
+        for s, ar in json.load(open(f)).items():
+            for a, rs in ar.items():
+                for r in rs:
+                    sec.setdefault(a, {})[(b[3], int(s), int(b[2][1:]), r["start"])] = r["sec"]
+    for a in ("early4", "brep"):
+        ks = [k for k in sec.get(a, {}) if k in sec.get("repair", {})]
+        for K in (None, 2, 3, 4):
+            kk = [k for k in ks if K in (None, k[2])]
+            if kk:
+                print(f"time {a} / exact repair{'' if K is None else f', K {K}'}: {sum(sec[a][k] for k in kk) / sum(sec['repair'][k] for k in kk):.3f}"
+                      f" ({len(kk)} starts; mean hours per fit of 5 starts {5 * np.mean([sec[a][k] for k in kk]) / 3600:.2f}"
+                      f" vs {5 * np.mean([sec['repair'][k] for k in kk]) / 3600:.2f})")
+    print(f"early4 against exact repair: gained {int((hit['early4'] & ~hit['repair']).sum())}, lost {int((hit['repair'] & ~hit['early4']).sum())}")
+    for i in d.index[~hit["early4"]]:
+        print(f"    miss {d.at[i, 'dataset']} {d.at[i, 'seed']} K {d.at[i, 'K']}: gap {d.at[i, 'early4_kl'] - best[i]:.3f} (exact repair {d.at[i, 'repair_kl'] - best[i]:.3f})")
+    done = bool(d[["early4_kl", "repair_kl", "brep_kl"]].notna().all().all() and len(d) == 60)
+    ok = done and hit["early4"].sum() >= 54 and hit["early4"].sum() >= hit["repair"].sum() - 2
+    print("VERDICT", {"early4": "PASS" if ok else "FAIL" if done else "incomplete"})
+
+
 if __name__ == "__main__":
-    if "--early" in sys.argv:
+    if "--early20" in sys.argv:
+        early20([x for x in sys.argv[1:] if x != "--early20"])
+    elif "--early" in sys.argv:
         early([x for x in sys.argv[1:] if x != "--early"])
     elif "--confirm" in sys.argv:
         confirm([x for x in sys.argv[1:] if x != "--confirm"])
