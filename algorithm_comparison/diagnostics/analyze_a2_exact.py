@@ -2,7 +2,8 @@
 Sec. 50.76 (scarce components): analyze_a2_exact.py --scarce <dir with A2_K{2,3,4}_*.csv>
 Sec. 50.79 (20 features): analyze_a2_exact.py --big <dir with A2_K*_*_s*.csv>
 Sec. 50.81 (starts): analyze_a2_exact.py --starts <dirs with A2S_*.csv>
-Sec. 50.83 (rule-based schedule): analyze_a2_exact.py --adaptive <dirs with A2S_*.csv, A2A_*.csv and A2A_*.json>"""
+Sec. 50.83 (rule-based schedule): analyze_a2_exact.py --adaptive <dirs with A2S_*.csv, A2A_*.csv and A2A_*.json>
+Sec. 50.85 (start temperature, search starts): analyze_a2_exact.py --fw <dirs with A2S_*, A2A_*, A2F_* files>"""
 import glob, os, sys
 import numpy as np, pandas as pd
 
@@ -268,8 +269,93 @@ def adaptive(paths):
     print("best kind of start per fit:", win.value_counts().to_dict())
 
 
+FW = ("t003", "t03", "build", "repair")
+
+
+def fw(paths):
+    """Sec. 50.85 (rule fixed there), each new arm separately: best KL within 0.02 nats of the overall best (lowest over
+    the six kinds of sec. 50.81, whole and lik of sec. 50.83, and the four new arms) in >= 90 % of the 60 fits -> goes to
+    the confirmatory run. Copies and group distance reported. Diagnostics: single starts, misses, search accuracy."""
+    import json
+    files = lambda pat: [f for p in paths for f in sorted(glob.glob(os.path.join(p, pat)))]
+    key = ["dataset", "seed", "gsize", "K"]
+    read = lambda pat: pd.concat([pd.read_csv(f) for f in files(pat)], ignore_index=True)
+    d = read("A2F_*.csv")
+    old = read("A2S_*.csv"); ad = read("A2A_*.csv").groupby(key, as_index=False).first()
+    cols = lambda arms: [f"{a}_{c}" for a in arms for c in ("kl", "kl_starts", "comps", "tv", "copies", "live", "sec")]
+    d = d.merge(old[key + ["cur_tv"] + cols(ARMS)], on=key, how="left", validate="1:1")
+    d = d.merge(ad[key + cols(NEW)], on=key, how="left", validate="1:1")
+    print("fits", len(d), d.groupby(["gsize", "K"]).size().to_dict(), "| without earlier rows:",
+          int(d.cur_tv.isna().sum() + d.whole_kl.isna().sum()))
+    print("tempered fits before repair = sec. 50.83 whole arm:",
+          f"{int((d.repair_kl_before == d.whole_kl_starts).sum())} of {len(d)}")
+    allk = [f"{a}_kl" for a in ARMS + NEW + FW]
+    best = d[allk].min(axis=1); win = d[allk].idxmin(axis=1).str[:-3]
+    best_comps = [d.at[i, f"{w}_comps"] for i, w in win.items()]
+    pd.set_option("display.width", 250)
+    hit, rows, verdict = {}, [], {}
+    for a in FW + NEW + ARMS:
+        gap = d[f"{a}_kl"] - best
+        hit[a] = gap <= 0.02
+        one = np.concatenate([np.array(str(x).split(";"), float) - b for x, b in zip(d[f"{a}_kl_starts"], best)])
+        rows.append(dict(arm=a, hits=int(hit[a].sum()), share=float(hit[a].mean()), mean_gap=float(gap.mean()),
+                         one_start=float((one <= 0.02).mean()), sec_med=float(d[f"{a}_sec"].median()),
+                         sec_sum=float(d[f"{a}_sec"].sum())))
+        if a in FW:
+            verdict[a] = hit[a].mean() >= 0.90
+    print("\nall arms against the same best (one_start: share of single starts within 0.02 nats):")
+    print(pd.DataFrame(rows).round(3).to_string(index=False))
+    for a in FW:
+        gap = d[f"{a}_kl"] - best
+        cells = []
+        for (gs, K), g in d.groupby(["gsize", "K"]):
+            s = g[g.exact_n05 >= K]
+            tv = g.groupby("dataset").agg(cur=("cur_tv", "mean"), arm=(f"{a}_tv", "mean"), wh=("whole_tv", "mean"))
+            cells.append(dict(features=5 * gs, K=K, within002=float(hit[a][g.index].mean()),
+                              whole002=float(hit["whole"][g.index].mean()), mean_gap=float(gap[g.index].mean()),
+                              tv_cur=";".join(f"{v:.4f}" for v in tv.cur), tv_whole=";".join(f"{v:.4f}" for v in tv.wh),
+                              tv_arm=";".join(f"{v:.4f}" for v in tv.arm),
+                              copies=f"{s[f'{a}_copies'].sum()}/{s[f'{a}_live'].sum()}", sec_med=float(g[f"{a}_sec"].median())))
+        print(f"\n== {a}: within 0.02 nats of the best in {hit[a].mean():.0%} of {len(d)} fits (>= 90 %) -> "
+              f"{'GOES TO THE CONFIRMATORY RUN' if verdict[a] else 'no'}")
+        print(pd.DataFrame(cells).round(4).to_string(index=False))
+        m = (~hit[a]).values
+        if m.any():
+            lt = np.array([len(_sets(x)) for x in d[f"{a}_comps"]]); lb = np.array([len(_sets(x)) for x in best_comps])
+            lack = np.array([bool(set(_sets(b)) - set(_sets(x))) for x, b in zip(d[f"{a}_comps"], best_comps)])
+            bt = np.array([_both(x, gs) for x, gs in zip(d[f"{a}_comps"], d.gsize)])
+            print(f"   misses {m.sum()}: gap median {gap[m].median():.3f}, max {gap[m].max():.3f}; lacks a set of the best "
+                  f"{int(lack[m].sum())}; fewer live sets {int((lt < lb)[m].sum())}; weight on 'both' sets {bt[m].mean():.2f}")
+            print("   ", "; ".join(f"{d.at[i, 'dataset'][0]}{d.at[i, 'seed']}/K{d.at[i, 'K']} {gap[i]:.3f} ({win[i]})"
+                                    for i in d.index[m]))
+    steps, rep = {"build": [], "repair": []}, []
+    for f in files("A2F_*.json"):
+        for s, arms in json.load(open(f)).items():
+            for a in steps:
+                for r in arms.get(a, []):
+                    steps[a] += [x for x in r["steps"] if "exact" in x]
+                    if a == "repair":
+                        rep.append(sum(x["kept"] for x in r["steps"]))
+    for a, x in steps.items():
+        if x:
+            x = pd.DataFrame(x)
+            print(f"\nsearch in {a}: {len(x)} searches; exact best set found {x.exact.mean():.1%}; gain found / best "
+                  f"{(x.gain / x.gain_max.clip(lower=1e-300)).mean():.3f}; sets scored median {x.scored.median():.0f}; "
+                  f"posterior probability of the chosen set median {x.p.median():.3f}"
+                  + (f"; moves kept {x.kept.mean():.0%}" if a == "repair" else ""))
+    if rep:
+        print("repair: kept moves per start", pd.Series(rep).value_counts().sort_index().to_dict(), "| fits gained over the "
+              f"tempered fit {int((hit['repair'] & ~hit['whole']).sum())}, lost {int((~hit['repair'] & hit['whole']).sum())}")
+    print("\nunions: " + "; ".join(f"{' + '.join(c)} {int(np.logical_or.reduce([hit[a] for a in c]).sum())}" for c in
+          (("whole", "search"), ("build", "whole"), ("build", "search"), ("repair", "build"), ("t003", "whole", "t03"), FW)))
+    print("best kind of start per fit:", win.value_counts().to_dict())
+    print("\nVERDICT", {k: ("confirmatory run" if v else "no") for k, v in verdict.items()})
+
+
 if __name__ == "__main__":
-    if "--adaptive" in sys.argv:
+    if "--fw" in sys.argv:
+        fw([x for x in sys.argv[1:] if x != "--fw"])
+    elif "--adaptive" in sys.argv:
         adaptive([x for x in sys.argv[1:] if x != "--adaptive"])
     elif "--starts" in sys.argv:
         starts([x for x in sys.argv[1:] if x != "--starts"])

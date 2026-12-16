@@ -21,6 +21,9 @@ Sec. 50.83 adds --adaptive (the tempering schedule chosen by a rule: from t 0.1,
          target by <= 0.05 nats as seen from the current fit; two paths, whole posterior and prior x likelihood^t;
          same five random vectors as sec. 50.81; --fine adds 0.01-nats arms, --arms picks arms) and --adaptive-check
          (A1-A3). Per-stage record in a .json beside the CSV.
+Sec. 50.85 adds --fw (start temperature and search starts: tempering from t 0.03 and 0.3; a build-up that adds one
+         component at a time on the set whose added weight lowers the KL most, a Frank-Wolfe step; tempering from 0.1
+         followed by moving the lightest component to that set while the KL falls) and --fw-check REF_CSV (F1-F4).
 Sec. 50.76 adds K (scarce components: 2, 3, 4) and per design: count of feature sets with exact probability >= 0.05,
          exact probability of the distinct supports of the live components (current, A2), and the top-K probability.
 """
@@ -482,7 +485,187 @@ def adaptive_checks(ref_csv):
     print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
 
 
+# ------------------------------------------------------------------------------------------------ sec. 50.85: start temperature, search starts
+LOG9 = float(np.log(9.0))                                                # components placed on a set: inclusion 0.9 / 0.1 (as sec. 50.81)
+
+
+def add_gain(lq, lp):
+    """For every set: how far KL(q || p) falls if weight is moved onto that set alone, at the best amount (a
+    Frank-Wolfe step with exact line search). With q0 = q(set), F = KL(q || p), L = log q0 - log p(set):
+    A = F - r, r = q0 (L - F) / (1 - q0) + log(1 - q0); gain = r + log(1 + p(set) e^A), best new mass
+    u = p e^A / (1 + p e^A). Zero where the best mass is not above q0 (covered). Unchanged if p is unnormalised.
+    Returns gain, u."""
+    q0 = np.minimum(np.exp(lq), 1 - 1e-12)
+    F = float(np.exp(lq) @ (lq - lp))
+    r = q0 * ((lq - lp) - F) / (1 - q0) + np.log1p(-q0)
+    a = lp + F - r
+    gain = r + np.logaddexp(0.0, a)
+    u = np.exp(-np.logaddexp(0.0, -a))
+    return np.where(u > q0, np.maximum(gain, 0.0), 0.0), u
+
+
+def under_covered(z, M, lp, K, g0, A, rng, n_steps):
+    """The set with the largest add_gain among those scored by a search (mh_search run on log gain, so sets are visited
+    in proportion to their gain). Record: did the search find the exact best set; gains; probabilities under p and q."""
+    lq = log_q(z, M, K)
+    gain, _ = add_gain(lq, lp)
+    sc = np.fromiter(mh_search(np.log(np.maximum(gain, 1e-300)), M, g0, A, rng, n_steps), int)
+    i = int(sc[np.argmax(gain[sc])]); j = int(np.argmax(gain))
+    return i, dict(exact=bool(gain[i] >= gain[j] - 1e-12), gain=float(gain[i]), gain_max=float(gain[j]),
+                   p=float(np.exp(lp[i])), q=float(np.exp(lq[i])), scored=int(len(sc)),
+                   set="-".join(map(str, np.flatnonzero(M[i]))))
+
+
+def a2_build(z0, M, lp, K, A, rng, n_steps=2000):
+    """Build-up: one component fitted from the first block of the random vector; then K - 1 times: a component on the
+    under-covered set found by the search (started at the set {theta > 0} of the next block), weight 1 / (k + 1), and
+    the whole mixture refitted."""
+    p = M.shape[1]; th0 = z0[:K * p].reshape(K, p)
+    F, z = a2_run(np.concatenate([th0[0], [0.0]]), M, lp, 1)
+    rec = [dict(F=F)]
+    for k in range(1, K):
+        i, r = under_covered(z, M, lp, k, (th0[k] > 0).astype(int), A, rng, n_steps)
+        th = z[:k * p].reshape(k, p); lw = z[k * p:] - logsumexp(z[k * p:])
+        z1 = np.concatenate([th.ravel(), np.where(M[i] == 1, LOG9, -LOG9),
+                             np.maximum(lw + np.log(k / (k + 1)), -39.0), [-np.log(k + 1)]])
+        F, z = a2_run(z1, M, lp, k + 1)
+        rec.append(dict(F=F, **r))
+    return F, z, rec
+
+
+def a2_repair(F, z, M, lp, K, A, rng, n_steps=2000, tol=1e-6):
+    """Repair of a finished fit: the lightest component (one merged into an identical heavier one counts as weight 0)
+    is moved to the under-covered set, weight 1 / K, and the whole mixture refitted; kept only if the KL falls by more
+    than tol. Stops at the first move that is not kept, at most K moves."""
+    p = M.shape[1]; rec = []
+    for _ in range(K):
+        th = z[:K * p].reshape(K, p).copy(); lw = z[K * p:] - logsumexp(z[K * p:])
+        al = 1 / (1 + np.exp(-th))
+        keep, wt = merge_identical(lw, [al])
+        w = np.zeros(K); w[keep] = wt
+        s = int(np.argmin(w))
+        i, r = under_covered(z, M, lp, K, (al[s] >= 0.5).astype(int), A, rng, n_steps)
+        th[s] = np.where(M[i] == 1, LOG9, -LOG9)
+        oth = np.arange(K) != s
+        w[oth] *= (1 - 1 / K) / w[oth].sum(); w[s] = 1 / K
+        F2, z2 = a2_run(np.concatenate([th.ravel(), np.maximum(np.log(np.maximum(w, 1e-300)), -39.0)]), M, lp, K)
+        kept = bool(F2 < F - tol)
+        rec.append(dict(F0=F, F=F2, kept=kept, moved_weight=float(np.exp(lw[s])), **r))
+        if not kept:
+            break
+        F, z = F2, z2
+    return F, z, rec
+
+
+def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000):
+    """Sec. 50.85: tempering from t 0.03 and 0.3; build-up; tempering from 0.1 then repair. Same five random vectors as
+    sec. 50.81. The tempered fits before repair are sec. 50.83's 'whole' arm (repair_kl_before: a check)."""
+    Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
+    p = Xs.shape[1]; om = 5 / p
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
+    M = ex["masks"].astype(float); lp = ex["logprob"]; pex = np.exp(lp)
+    rng = np.random.default_rng((50081, seed, len(dataset), gsize))            # as run_starts: the random vectors first
+    rand = [np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)]) for _ in range(n_each)]
+    A = np.abs(np.nan_to_num(np.corrcoef(Xs, rowvar=False))); np.fill_diagonal(A, 0.0)
+    tgt, ell = temper_path(lp, M, om, "whole")
+    srng = lambda arm, i: np.random.default_rng((50085, seed, len(dataset), gsize, K, arm, i))
+    def temper(t0):
+        def f(i, z0):
+            F, z, traj, _ = a2_adaptive(z0, M, lp, K, tgt, ell, G, t0=t0)
+            return F, z, dict(stages=traj)
+        return f
+    def build(i, z0):
+        F, z, rec = a2_build(z0, M, lp, K, A, srng(1, i), n_steps)
+        return F, z, dict(steps=rec)
+    def repair(i, z0):
+        F0, z, traj, _ = a2_adaptive(z0, M, lp, K, tgt, ell, G)
+        F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(2, i), n_steps)
+        return F, z, dict(before=F0, steps=rec)
+    row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, exact_n05=int((pex >= 0.05).sum()),
+               topK_mass=float(np.sort(pex)[::-1][:K].sum()))
+    recs = {}
+    for name, fit in dict(t003=temper(0.03), t03=temper(0.3), build=build, repair=repair).items():
+        if only and name not in only:
+            continue
+        t0 = time.perf_counter()
+        res = [fit(i, z) for i, z in enumerate(rand)]
+        F, z, _ = min(res, key=lambda r: r[0])
+        th = z[:K * p].reshape(K, p); ph = z[K * p:]
+        row[f"{name}_kl"] = F
+        row[f"{name}_kl_starts"] = ";".join(f"{r[0]:.4f}" for r in res)
+        row.update({f"{name}_{k}": v for k, v in
+                    support_readout(1 / (1 + np.exp(-th)), ph - logsumexp(ph), G, ex).items()})
+        if name == "repair":
+            row["repair_kl_before"] = ";".join(f"{r[2]['before']:.4f}" for r in res)
+        row[f"{name}_sec"] = time.perf_counter() - t0
+        recs[name] = [r[2] for r in res]
+    return row, recs
+
+
+def fw_checks(ref_csv):
+    """F1: add_gain equals a direct numerical minimisation of the KL over the mass moved to the set, also when p is
+    unnormalised. F2: the search on log gain finds the exact best set on a 9-feature design from 20 starts (>= 18).
+    F3: tempering from t 0.1 reproduces sec. 50.83's whole arm (diabetes 1, K 2, from ref_csv). F4: the repair never
+    returns a higher KL than it was given, and its returned KL is the objective at the returned point."""
+    import pandas as pd
+    from scipy.optimize import minimize_scalar
+    ok = {}
+    Xs, y, sigma, G, cols, _ = design("diabetes", 1)
+    ex = em.exact_posterior(Xs[:, :9], y, sigma, TAU, 5 / 9)
+    M = ex["masks"].astype(float); lp = ex["logprob"]; p, K = 9, 2
+    A = np.abs(np.corrcoef(Xs[:, :9], rowvar=False)); np.fill_diagonal(A, 0.0)
+    r = np.random.default_rng(6)
+    z = np.concatenate([r.normal(0, 2, K * p), [0.0, -1.0]])
+    Fz, zf = a2_run(z, M, lp, K)
+    err, err_u, ncov = [], [], 0
+    for zz in (z, zf):
+        lq = log_q(zz, M, K); q = np.exp(lq); F = float(q @ (lq - lp)); gain, _ = add_gain(lq, lp)
+        err_u.append(float(np.max(np.abs(add_gain(lq, lp + 3.7)[0] - gain))))
+        for i in list(np.argsort(-lp)[:15]) + list(r.choice(len(lp), 15, replace=False)):
+            rest = np.arange(len(lp)) != i
+            def kl(u):
+                lqr = lq[rest] + np.log1p(-u) - np.log1p(-q[i])
+                return float(u * (np.log(u) - lp[i]) + np.exp(lqr) @ (lqr - lp[rest]))
+            o = minimize_scalar(kl, bounds=(q[i], 1 - 1e-9), method="bounded", options=dict(xatol=1e-12))
+            err.append(abs(max(F - o.fun, 0.0) - gain[i])); ncov += int(gain[i] == 0)
+    ok["F1"] = max(err) < 1e-6 and max(err_u) < 1e-9
+    print(f"F1 gain vs direct minimisation, 60 sets ({ncov} covered): max |diff| {max(err):.1e}; unnormalised p "
+          f"{max(err_u):.1e} -> {'pass' if ok['F1'] else 'FAIL'}")
+    hit = sum(under_covered(zf, M, lp, K, r.integers(0, 2, p), A, np.random.default_rng(i), 2000)[1]["exact"]
+              for i in range(20))
+    ok["F2"] = hit >= 18
+    print(f"F2 search finds the exact best set from {hit} of 20 starts -> {'pass' if ok['F2'] else 'FAIL'}")
+    ref = pd.read_csv(ref_csv); ref = ref[(ref.dataset == "diabetes") & (ref.seed == 1)].iloc[0]
+    row, rec = run_fw("diabetes", 1, int(ref.K), 3, only=("repair",))
+    ok["F3"] = row["repair_kl_before"] == ref.whole_kl_starts
+    print(f"F3 sec. 50.83 whole arm reproduced: {row['repair_kl_before']} vs {ref.whole_kl_starts} -> "
+          f"{'pass' if ok['F3'] else 'FAIL'}")
+    F2, z2, rc = a2_repair(Fz, zf, M, lp, K, A, np.random.default_rng(0))
+    after = [float(x) for x in row["repair_kl_starts"].split(";")]; bef = [float(x) for x in row["repair_kl_before"].split(";")]
+    ok["F4"] = F2 <= Fz and abs(a2_obj(z2, M, lp, K)[0] - F2) < 1e-12 and all(a <= b for a, b in zip(after, bef))
+    print(f"F4 repair never worse: {Fz:.4f} -> {F2:.4f} ({len(rc)} moves tried); {bef} -> {after} -> "
+          f"{'pass' if ok['F4'] else 'FAIL'}")
+    print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
+
+
 # ------------------------------------------------------------------------------------------------ readout
+def support_readout(alpha, lw, G, ex):
+    """Readout of secs. 50.81-50.85 on inclusion probabilities and weights: live, copies, distinct sets, group distance,
+    exact probability of the live sets, weight on sets holding two members of one group, duplicates before merging."""
+    pex = np.exp(ex["logprob"]); p = alpha.shape[1]; pw = 2 ** np.arange(p)[::-1]; K = len(lw)
+    live, ncopy, dist = copies(alpha, lw, [alpha])
+    keep, wt = merge_identical(lw, [alpha])
+    S = alpha >= 0.5
+    sup = {tuple(S[k].astype(int)) for k, w in zip(keep, wt) if w >= 0.01}
+    return dict(live=live, copies=ncopy, distinct=dist,
+                tv=float(np.mean([0.5 * np.abs(group_probs(alpha, lw, B) - exact_group(ex, B)).sum() for B in G])),
+                mass=float(sum(pex[int(np.array(s) @ pw)] for s in sup)),
+                dup=1.0 - len({tuple(S[k]) for k in range(K)}) / K,
+                both=float(sum(np.exp(lw[k]) for k in range(K) if any(S[k, B].sum() >= 2 for B in G))),
+                comps=";".join(f"{w:.3f}:" + "-".join(map(str, np.flatnonzero(S[k])))
+                               for k, w in sorted(zip(keep, wt), key=lambda x: -x[1]) if w >= 0.01))
+
+
 def merge_identical(lw, params):
     """params: list of (K, p) arrays; components equal in all within 0.01 are merged (weights summed, heavier kept)."""
     w = np.exp(lw); K = len(w)
@@ -643,6 +826,9 @@ def main():
     ap.add_argument("--arms", nargs="+", help="sec. 50.83: run only these arms (whole, lik, whole_fine, lik_fine)")
     ap.add_argument("--adaptive-check", dest="adaptive_check", metavar="REF_CSV",
                     help="sec. 50.83 checks A1-A3 (REF_CSV: sec. 50.81 A2S_g3_K2_diabetes.csv)")
+    ap.add_argument("--fw", action="store_true", help="sec. 50.85: start temperature and search starts")
+    ap.add_argument("--fw-check", dest="fw_check", metavar="REF_CSV",
+                    help="sec. 50.85 checks F1-F4 (REF_CSV: sec. 50.83 A2A_g3_K2_diabetes.csv)")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.check:
@@ -651,16 +837,19 @@ def main():
         starts_checks(); return
     if a.adaptive_check:
         adaptive_checks(a.adaptive_check); return
+    if a.fw_check:
+        fw_checks(a.fw_check); return
     rows = []
-    if a.adaptive:
+    if a.adaptive or a.fw:
         import json
         trajs = {}
         for s in a.seeds:
-            r, tr = run_adaptive(a.dataset, s, a.K, a.gsize, a.fine, only=a.arms)
+            r, tr = (run_fw(a.dataset, s, a.K, a.gsize, only=a.arms) if a.fw else
+                     run_adaptive(a.dataset, s, a.K, a.gsize, a.fine, only=a.arms))
             rows.append(r); trajs[str(s)] = tr
             print(f"{a.dataset} seed {s} K {a.K} p {r['p']}: " + " | ".join(
-                f"{n} {r[n + '_kl']:.3f} c{r[n + '_copies']}/{r[n + '_live']} stages {r[n + '_stages']} "
-                f"{r[n + '_sec']:.0f}s" for n in tr), flush=True)
+                f"{n} {r[n + '_kl']:.4f} c{r[n + '_copies']}/{r[n + '_live']} "
+                + (f"stages {r[n + '_stages']} " if n + "_stages" in r else "") + f"{r[n + '_sec']:.0f}s" for n in tr), flush=True)
             with open(a.out, "w", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
                 w.writeheader(); w.writerows(rows)
