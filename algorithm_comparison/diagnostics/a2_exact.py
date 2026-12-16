@@ -557,9 +557,11 @@ def a2_repair(F, z, M, lp, K, A, rng, n_steps=2000, tol=1e-6):
     return F, z, rec
 
 
-def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000):
+def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=None):
     """Sec. 50.85: tempering from t 0.03 and 0.3; build-up; tempering from 0.1 then repair. Same five random vectors as
-    sec. 50.81. The tempered fits before repair are sec. 50.83's 'whole' arm (repair_kl_before: a check)."""
+    sec. 50.81. The tempered fits before repair are sec. 50.83's 'whole' arm (repair_kl_before: a check).
+    Sec. 50.87: brep = build-up then repair (no tempering; before repair it is the 'build' arm, same search draws).
+    which: run only these starts (0-4); the analysis joins the parts of a fit."""
     Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
     p = Xs.shape[1]; om = 5 / p
     ex = em.exact_posterior(Xs, y, sigma, TAU, om)
@@ -581,22 +583,30 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000):
         F0, z, traj, _ = a2_adaptive(z0, M, lp, K, tgt, ell, G)
         F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(2, i), n_steps)
         return F, z, dict(before=F0, steps=rec)
+    def brep(i, z0):
+        F0, z, rec0 = a2_build(z0, M, lp, K, A, srng(1, i), n_steps)
+        F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(3, i), n_steps)
+        return F, z, dict(before=F0, build=rec0, steps=rec)
+    which = list(range(n_each)) if which is None else list(which)
     row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, exact_n05=int((pex >= 0.05).sum()),
-               topK_mass=float(np.sort(pex)[::-1][:K].sum()))
+               topK_mass=float(np.sort(pex)[::-1][:K].sum()), starts=";".join(map(str, which)))
     recs = {}
-    for name, fit in dict(t003=temper(0.03), t03=temper(0.3), build=build, repair=repair).items():
-        if only and name not in only:
+    for name, fit in dict(t003=temper(0.03), t03=temper(0.3), build=build, repair=repair, brep=brep).items():
+        if name not in (only or ("t003", "t03", "build", "repair")):
             continue
         t0 = time.perf_counter()
-        res = [fit(i, z) for i, z in enumerate(rand)]
+        res = []
+        for i in which:
+            t1 = time.perf_counter(); F, z, rc = fit(i, rand[i])
+            res.append((F, z, dict(start=i, sec=round(time.perf_counter() - t1, 1), z=[round(float(v), 5) for v in z], **rc)))
         F, z, _ = min(res, key=lambda r: r[0])
         th = z[:K * p].reshape(K, p); ph = z[K * p:]
         row[f"{name}_kl"] = F
         row[f"{name}_kl_starts"] = ";".join(f"{r[0]:.4f}" for r in res)
         row.update({f"{name}_{k}": v for k, v in
                     support_readout(1 / (1 + np.exp(-th)), ph - logsumexp(ph), G, ex).items()})
-        if name == "repair":
-            row["repair_kl_before"] = ";".join(f"{r[2]['before']:.4f}" for r in res)
+        if name in ("repair", "brep"):
+            row[f"{name}_kl_before"] = ";".join(f"{r[2]['before']:.4f}" for r in res)
         row[f"{name}_sec"] = time.perf_counter() - t0
         recs[name] = [r[2] for r in res]
     return row, recs
@@ -823,10 +833,12 @@ def main():
     ap.add_argument("--starts-check", dest="starts_check", action="store_true", help="sec. 50.81 checks T1-T3")
     ap.add_argument("--adaptive", action="store_true", help="sec. 50.83: rule-based schedule, whole and lik paths")
     ap.add_argument("--fine", action="store_true", help="sec. 50.83: also the 0.01-nats arms (15 features)")
-    ap.add_argument("--arms", nargs="+", help="sec. 50.83: run only these arms (whole, lik, whole_fine, lik_fine)")
+    ap.add_argument("--arms", nargs="+", help="run only these arms (sec. 50.83: whole, lik, whole_fine, lik_fine; "
+                    "sec. 50.85, with --fw: t003, t03, build, repair; sec. 50.87: brep)")
     ap.add_argument("--adaptive-check", dest="adaptive_check", metavar="REF_CSV",
                     help="sec. 50.83 checks A1-A3 (REF_CSV: sec. 50.81 A2S_g3_K2_diabetes.csv)")
     ap.add_argument("--fw", action="store_true", help="sec. 50.85: start temperature and search starts")
+    ap.add_argument("--which", type=int, nargs="+", help="sec. 50.87, with --fw: run only these starts (0-4)")
     ap.add_argument("--fw-check", dest="fw_check", metavar="REF_CSV",
                     help="sec. 50.85 checks F1-F4 (REF_CSV: sec. 50.83 A2A_g3_K2_diabetes.csv)")
     ap.add_argument("--out")
@@ -844,7 +856,7 @@ def main():
         import json
         trajs = {}
         for s in a.seeds:
-            r, tr = (run_fw(a.dataset, s, a.K, a.gsize, only=a.arms) if a.fw else
+            r, tr = (run_fw(a.dataset, s, a.K, a.gsize, only=a.arms, which=a.which) if a.fw else
                      run_adaptive(a.dataset, s, a.K, a.gsize, a.fine, only=a.arms))
             rows.append(r); trajs[str(s)] = tr
             print(f"{a.dataset} seed {s} K {a.K} p {r['p']}: " + " | ".join(
