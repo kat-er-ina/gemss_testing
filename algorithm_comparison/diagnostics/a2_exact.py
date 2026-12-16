@@ -121,12 +121,22 @@ def a2_starts(M, lp, K, cur_alpha, cur_lw, rng, n_random=10, n_post=9):
 T_SCHED = (0.1, 0.2, 0.35, 0.5, 0.7, 1.0)                              # tempering stages: target p(gamma | y)^t
 
 
-def a2_run(z0, M, lp, K, maxiter=3000):
-    """One L-BFGS run of the A2 objective from z0 (the inner step of a2_fit)."""
-    p = M.shape[1]
+EVALS = [0]                                                             # objective evaluations in a2_run so far (sec. 50.88)
+STOP_WINDOW = 10
+
+
+def a2_run(z0, M, lp, K, maxiter=3000, tol=None):
+    """One L-BFGS run of the A2 objective from z0 (the inner step of a2_fit). tol (sec. 50.88): stop once the KL has
+    fallen by less than tol nats over the last STOP_WINDOW iterations; None: to full convergence."""
+    p = M.shape[1]; tr = []
+    def stop(intermediate_result):
+        tr.append(float(intermediate_result.fun))
+        if len(tr) > STOP_WINDOW and tr[-1 - STOP_WINDOW] - tr[-1] < tol:
+            raise StopIteration
     r = minimize(a2_obj, z0, args=(M, lp, K), jac=True, method="L-BFGS-B",
-                 bounds=[(-25, 25)] * (K * p) + [(-40, 40)] * K,
+                 bounds=[(-25, 25)] * (K * p) + [(-40, 40)] * K, callback=None if tol is None else stop,
                  options=dict(maxiter=maxiter, maxfun=4 * maxiter, ftol=1e-13, gtol=1e-9))
+    EVALS[0] += int(r.nfev)
     return float(r.fun), r.x
 
 
@@ -376,12 +386,12 @@ def stage_record(z, M, K, G, t, F):
     return dict(t=round(float(t), 6), F=round(F, 6), distinct=int(dist), both=round(both, 4))
 
 
-def a2_adaptive(z0, M, lp, K, tgt, ell, G, nats=STEP_NATS, t0=T0, max_stages=MAX_STAGES):
+def a2_adaptive(z0, M, lp, K, tgt, ell, G, nats=STEP_NATS, t0=T0, max_stages=MAX_STAGES, tol=None):
     """Joint A2 fit along the path, each step the largest that moves the target by <= nats as seen from the current
-    fit (warm-started). Returns KL to p(gamma | y) at t = 1, z, the per-stage record, and whether the cap was hit."""
+    fit (warm-started). tol (sec. 50.88): early stopping of every stage before t = 1 (a2_run). Returns KL to p(gamma | y) at t = 1, z, the per-stage record, and whether the cap was hit."""
     t, z, traj, capped = t0, z0, [], False
     while True:
-        F, z = a2_run(z, M, tgt(t), K)
+        F, z = a2_run(z, M, tgt(t), K, tol=tol if t < 1.0 else None)
         traj.append(stage_record(z, M, K, G, t, F))
         if t >= 1.0:
             break
@@ -561,7 +571,8 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
     """Sec. 50.85: tempering from t 0.03 and 0.3; build-up; tempering from 0.1 then repair. Same five random vectors as
     sec. 50.81. The tempered fits before repair are sec. 50.83's 'whole' arm (repair_kl_before: a check).
     Sec. 50.87: brep = build-up then repair (no tempering; before repair it is the 'build' arm, same search draws).
-    which: run only these starts (0-4); the analysis joins the parts of a fit."""
+    which: run only these starts (0-4); the analysis joins the parts of a fit.
+    Sec. 50.88: early3, early4 = repair with every temperature before t = 1 stopped early (tolerance 1e-3, 1e-4 nats)."""
     Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
     p = Xs.shape[1]; om = 5 / p
     ex = em.exact_posterior(Xs, y, sigma, TAU, om)
@@ -579,10 +590,14 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
     def build(i, z0):
         F, z, rec = a2_build(z0, M, lp, K, A, srng(1, i), n_steps)
         return F, z, dict(steps=rec)
-    def repair(i, z0):
-        F0, z, traj, _ = a2_adaptive(z0, M, lp, K, tgt, ell, G)
-        F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(2, i), n_steps)
-        return F, z, dict(before=F0, steps=rec)
+    def repair_tol(tol):
+        def f(i, z0):
+            e0 = EVALS[0]
+            F0, z, traj, _ = a2_adaptive(z0, M, lp, K, tgt, ell, G, tol=tol)
+            e1 = EVALS[0]
+            F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(2, i), n_steps)
+            return F, z, dict(before=F0, steps=rec, stages=len(traj), ev_temper=e1 - e0, ev_repair=EVALS[0] - e1)
+        return f
     def brep(i, z0):
         F0, z, rec0 = a2_build(z0, M, lp, K, A, srng(1, i), n_steps)
         F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(3, i), n_steps)
@@ -591,7 +606,8 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
     row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, exact_n05=int((pex >= 0.05).sum()),
                topK_mass=float(np.sort(pex)[::-1][:K].sum()), starts=";".join(map(str, which)))
     recs = {}
-    for name, fit in dict(t003=temper(0.03), t03=temper(0.3), build=build, repair=repair, brep=brep).items():
+    for name, fit in dict(t003=temper(0.03), t03=temper(0.3), build=build, repair=repair_tol(None), brep=brep,
+                          early3=repair_tol(1e-3), early4=repair_tol(1e-4)).items():
         if name not in (only or ("t003", "t03", "build", "repair")):
             continue
         t0 = time.perf_counter()
@@ -605,11 +621,43 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
         row[f"{name}_kl_starts"] = ";".join(f"{r[0]:.4f}" for r in res)
         row.update({f"{name}_{k}": v for k, v in
                     support_readout(1 / (1 + np.exp(-th)), ph - logsumexp(ph), G, ex).items()})
-        if name in ("repair", "brep"):
+        if name in ("repair", "brep", "early3", "early4"):
             row[f"{name}_kl_before"] = ";".join(f"{r[2]['before']:.4f}" for r in res)
         row[f"{name}_sec"] = time.perf_counter() - t0
         recs[name] = [r[2] for r in res]
     return row, recs
+
+
+def early_checks():
+    """S1: with a tolerance that can never be met (-1) the early-stopping code returns exactly the full-convergence path.
+    S2: a stopped run returns the objective at the returned point, and the stopping rule holds there but not one
+    iteration earlier. S3: the last stage (t = 1) runs to full convergence: projected gradient as small as without."""
+    ok = {}
+    Xs, y, sigma, G, cols, _ = design("diabetes", 1); Xs, G = Xs[:, :9], G[:3]; om = 5 / 9
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
+    M = ex["masks"].astype(float); lp = ex["logprob"]; p, K = 9, 3
+    z0 = np.concatenate([np.random.default_rng(4).normal(0, 2, K * p), np.zeros(K)])
+    tgt, ell = temper_path(lp, M, om, "whole")
+    a, b = (a2_adaptive(z0, M, lp, K, tgt, ell, G, tol=t) for t in (None, -1.0))
+    ok["S1"] = a[0] == b[0] and np.array_equal(a[1], b[1])
+    print(f"S1 tolerance never met = full convergence: {a[0]:.6f} vs {b[0]:.6f} -> {'pass' if ok['S1'] else 'FAIL'}")
+    T = tgt(0.1); F, z = a2_run(z0, M, T, K, tol=1e-3)
+    tr = []
+    minimize(a2_obj, z0, args=(M, T, K), jac=True, method="L-BFGS-B", bounds=[(-25, 25)] * (K * p) + [(-40, 40)] * K,
+             callback=lambda intermediate_result: tr.append(float(intermediate_result.fun)),
+             options=dict(maxiter=3000, maxfun=12000, ftol=1e-13, gtol=1e-9))
+    n = next(i for i in range(STOP_WINDOW, len(tr)) if tr[i - STOP_WINDOW] - tr[i] < 1e-3)
+    ok["S2"] = abs(a2_obj(z, M, T, K)[0] - F) < 1e-12 and abs(tr[n] - F) < 1e-12
+    print(f"S2 stopped after iteration {n + 1} of {len(tr)}: KL {F:.6f} vs {tr[n]:.6f} there, {tr[-1]:.6f} converged -> "
+          f"{'pass' if ok['S2'] else 'FAIL'}")
+    c = a2_adaptive(z0, M, lp, K, tgt, ell, G, tol=1e-3)
+    pg = []
+    for r in (a, c):
+        x = r[1]; g = a2_obj(x, M, lp, K)[1]; lim = np.r_[np.full(K * p, 25.0), np.full(K, 40.0)]
+        pg.append(float(np.max(np.abs(np.clip(x - g, -lim, lim) - x))))
+    ok["S3"] = pg[1] < max(10 * pg[0], 1e-5)
+    print(f"S3 projected gradient at t = 1: full {pg[0]:.1e}, early {pg[1]:.1e} -> {'pass' if ok['S3'] else 'FAIL'}")
+    print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
 
 
 def fw_checks(ref_csv):
@@ -834,11 +882,12 @@ def main():
     ap.add_argument("--adaptive", action="store_true", help="sec. 50.83: rule-based schedule, whole and lik paths")
     ap.add_argument("--fine", action="store_true", help="sec. 50.83: also the 0.01-nats arms (15 features)")
     ap.add_argument("--arms", nargs="+", help="run only these arms (sec. 50.83: whole, lik, whole_fine, lik_fine; "
-                    "sec. 50.85, with --fw: t003, t03, build, repair; sec. 50.87: brep)")
+                    "sec. 50.85, with --fw: t003, t03, build, repair; sec. 50.87: brep; sec. 50.88: early3, early4)")
     ap.add_argument("--adaptive-check", dest="adaptive_check", metavar="REF_CSV",
                     help="sec. 50.83 checks A1-A3 (REF_CSV: sec. 50.81 A2S_g3_K2_diabetes.csv)")
     ap.add_argument("--fw", action="store_true", help="sec. 50.85: start temperature and search starts")
     ap.add_argument("--which", type=int, nargs="+", help="sec. 50.87, with --fw: run only these starts (0-4)")
+    ap.add_argument("--early-check", dest="early_check", action="store_true", help="sec. 50.88 checks S1-S3")
     ap.add_argument("--fw-check", dest="fw_check", metavar="REF_CSV",
                     help="sec. 50.85 checks F1-F4 (REF_CSV: sec. 50.83 A2A_g3_K2_diabetes.csv)")
     ap.add_argument("--out")
@@ -849,6 +898,8 @@ def main():
         starts_checks(); return
     if a.adaptive_check:
         adaptive_checks(a.adaptive_check); return
+    if a.early_check:
+        early_checks(); return
     if a.fw_check:
         fw_checks(a.fw_check); return
     rows = []

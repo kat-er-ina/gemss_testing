@@ -4,7 +4,8 @@ Sec. 50.79 (20 features): analyze_a2_exact.py --big <dir with A2_K*_*_s*.csv>
 Sec. 50.81 (starts): analyze_a2_exact.py --starts <dirs with A2S_*.csv>
 Sec. 50.83 (rule-based schedule): analyze_a2_exact.py --adaptive <dirs with A2S_*.csv, A2A_*.csv and A2A_*.json>
 Sec. 50.85 (start temperature, search starts): analyze_a2_exact.py --fw <dirs with A2S_*, A2A_*, A2F_* files>
-Sec. 50.87 (confirmatory run): analyze_a2_exact.py --confirm <dirs with A2S_*, A2A_*, A2F_* files>"""
+Sec. 50.87 (confirmatory run): analyze_a2_exact.py --confirm <dirs with A2S_*, A2A_*, A2F_* files>
+Sec. 50.88 (early stopping per temperature): analyze_a2_exact.py --early <the same dirs, with A2FB_* counts>"""
 import glob, os, sys
 import numpy as np, pandas as pd
 
@@ -453,8 +454,62 @@ def confirm(paths):
     print("VERDICT", {a: ("PASS" if ok1.get(a) and ok3[a] else "FAIL") for a in ok3})
 
 
+def early(paths, gsize=3, need=56):
+    """Sec. 50.88 (rules fixed there), for early3 and early4 separately: within 0.02 nats of the overall best in >= 56 of
+    the 60 fits at 15 features, and at most 1/3 of the objective evaluations of the exact version (tempering + repair,
+    on the fits where the exact version was counted: files A2FB_*)."""
+    import json
+    files = lambda pat: [f for p in paths for f in sorted(glob.glob(os.path.join(p, pat)))]
+    key = ["dataset", "seed", "gsize", "K"]
+    f_ = pd.concat([pd.read_csv(f) for f in files("A2F_*.csv") + files("A2S_*.csv") + files("A2A_*.csv")], ignore_index=True)
+    d = f_[f_.gsize == gsize].groupby(key, as_index=False).first()       # every arm's columns in one row per fit
+    arms = [a for a in ("early3", "early4", "repair", "brep", "build", "t003", "t03") + NEW + ARMS if f"{a}_kl" in d]
+    best = d[[f"{a}_kl" for a in arms]].min(axis=1)
+    hit = {a: d[f"{a}_kl"] - best <= 0.02 for a in arms}
+    ev, base = {}, {}
+    for pat, out in (("A2F_*.json", ev), ("A2FB_*.json", base)):
+        for f in files(pat):
+            b = os.path.basename(f)[:-5].split("_")                      # A2F[B]_g<gs>_K<K>_<dataset>...
+            if b[1] != f"g{gsize}":
+                continue
+            for s, ar in json.load(open(f)).items():
+                for a, rs in ar.items():
+                    for r in rs:
+                        if "ev_temper" in r:
+                            out[(a, b[3], int(s), int(b[2][1:]), r["start"])] = (r["ev_temper"], r["ev_repair"], r["sec"], r["stages"])
+    print("fits", len(d), d.groupby("K").size().to_dict(), "| starts counted for the exact version", len(base))
+    rows, verdict = [], {}
+    for a in ("early3", "early4", "repair", "whole", "brep", "build"):
+        one = np.array([[float(v) - b for v in str(x).split(";")] for x, b in zip(d[f"{a}_kl_starts"], best)]) <= 0.02
+        gap = d[f"{a}_kl"] - best
+        r = dict(arm=a, hits=int(hit[a].sum()), one_start=float(one.mean()), mean_gap=float(gap.mean()),
+                 **{f"K{K}": int(hit[a][g.index].sum()) for K, g in d.groupby("K")},
+                 tv=float(d[f"{a}_tv"].mean()), sec_mean=float(d[f"{a}_sec"].mean()))
+        if f"{a}_kl_before" in d:
+            bf = np.array([[float(v) - b for v in str(x).split(";")] for x, b in zip(d[f"{a}_kl_before"], best)])
+            r["hits_before_repair"] = int((bf.min(1) <= 0.02).sum())
+        rows.append(r)
+    print(pd.DataFrame(rows).round(4).to_string(index=False))
+    for a in ("early3", "early4"):
+        ks = [k for k in base if (a,) + k[1:] in ev]
+        B, E = np.array([base[k] for k in ks], float), np.array([ev[(a,) + k[1:]] for k in ks], float)
+        ratio = (E[:, 0] + E[:, 1]).sum() / (B[:, 0] + B[:, 1]).sum()
+        verdict[a] = bool(hit[a].sum() >= need and ratio <= 1 / 3)
+        print(f"\n{a}: hits {int(hit[a].sum())} of {len(d)} (>= {need}); evaluations against the exact version on {len(ks)} starts: "
+              f"total {ratio:.3f} (<= 0.333), tempering {E[:, 0].sum() / B[:, 0].sum():.3f}, repair {E[:, 1].sum() / B[:, 1].sum():.3f}; "
+              f"time {E[:, 2].sum() / B[:, 2].sum():.3f}; stages {E[:, 3].mean():.1f} vs {B[:, 3].mean():.1f}; exact version: repair share of "
+              f"evaluations {B[:, 1].sum() / (B[:, 0] + B[:, 1]).sum():.2f} -> {'PASS' if verdict[a] else 'FAIL'}")
+        print(f"   against the exact repair arm: fits gained {int((hit[a] & ~hit['repair']).sum())}, lost {int((hit['repair'] & ~hit[a]).sum())}")
+        for i in d.index[~hit[a]]:
+            print(f"    miss {d.at[i, 'dataset']} {d.at[i, 'seed']} K {d.at[i, 'K']}: gap {d.at[i, f'{a}_kl'] - best[i]:.3f}"
+                  f" (exact repair {d.at[i, 'repair_kl'] - best[i]:.3f})")
+    print("\nVERDICT", {a: ("PASS" if v else "FAIL") for a, v in verdict.items()})
+
+
 if __name__ == "__main__":
-    if "--confirm" in sys.argv:
+    if "--early" in sys.argv:
+        early([x for x in sys.argv[1:] if x != "--early"])
+    elif "--confirm" in sys.argv:
         confirm([x for x in sys.argv[1:] if x != "--confirm"])
     elif "--fw" in sys.argv:
         fw([x for x in sys.argv[1:] if x != "--fw"])
