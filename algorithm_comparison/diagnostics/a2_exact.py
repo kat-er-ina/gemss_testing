@@ -526,27 +526,55 @@ def under_covered(z, M, lp, K, g0, A, rng, n_steps):
                    set="-".join(map(str, np.flatnonzero(M[i]))))
 
 
-def a2_build(z0, M, lp, K, A, rng, n_steps=2000):
+SHARP = (0.9, 0.99, 0.999, 0.9999)                                       # sec. 50.91: inclusion of a placed component
+
+
+def place(th, w, i, M, lp):
+    """Sec. 50.91: where a component put on set i starts, given the rest of the mixture (logits th, weights w summing to
+    1): its logits and its weight. Weight: the best one for a component that is exactly the set (add_gain). Sharpness:
+    the softest of SHARP whose start has at least half of the computed fall below the rest's KL (the lowest start if
+    none has), so the refit, which never goes up, cannot lose the step. Returns logits, weight, start KL, rest's KL,
+    computed fall, sharpness."""
+    k, p = th.shape
+    lq = log_q(np.concatenate([th.ravel(), np.log(np.maximum(w, 1e-300))]), M, k)
+    gain, u = add_gain(lq, lp); F = float(np.exp(lq) @ (lq - lp)); q0 = float(np.exp(lq[i]))
+    rho = float(np.clip((u[i] - q0) / (1 - q0), 1e-12, 1 - 1e-12))
+    best = None
+    for c in SHARP:
+        t = np.where(M[i] == 1, 1.0, -1.0) * np.log(c / (1 - c))
+        lqs = np.logaddexp(lq + np.log1p(-rho), log_q(np.concatenate([t, [0.0]]), M, 1) + np.log(rho))
+        Fs = float(np.exp(lqs) @ (lqs - lp))
+        if best is None or Fs < best[2]:
+            best = (t, rho, Fs, F, float(gain[i]), c)
+        if Fs <= F - gain[i] / 2:
+            break
+    return best
+
+
+def a2_build(z0, M, lp, K, A, rng, n_steps=2000, best_w=False):
     """Build-up: one component fitted from the first block of the random vector; then K - 1 times: a component on the
     under-covered set found by the search (started at the set {theta > 0} of the next block), weight 1 / (k + 1), and
-    the whole mixture refitted."""
+    the whole mixture refitted. best_w (sec. 50.91): weight and sharpness from place()."""
     p = M.shape[1]; th0 = z0[:K * p].reshape(K, p)
     F, z = a2_run(np.concatenate([th0[0], [0.0]]), M, lp, 1)
     rec = [dict(F=F)]
     for k in range(1, K):
         i, r = under_covered(z, M, lp, k, (th0[k] > 0).astype(int), A, rng, n_steps)
         th = z[:k * p].reshape(k, p); lw = z[k * p:] - logsumexp(z[k * p:])
-        z1 = np.concatenate([th.ravel(), np.where(M[i] == 1, LOG9, -LOG9),
-                             np.maximum(lw + np.log(k / (k + 1)), -39.0), [-np.log(k + 1)]])
+        t, rho = np.where(M[i] == 1, LOG9, -LOG9), 1 / (k + 1)
+        if best_w:
+            t, rho, r["F_start"], _, _, r["sharp"] = place(th, np.exp(lw), i, M, lp); r["w_start"] = rho
+        z1 = np.concatenate([th.ravel(), t, np.maximum(lw + np.log(1 - rho), -39.0), [np.log(rho)]])
         F, z = a2_run(z1, M, lp, k + 1)
         rec.append(dict(F=F, **r))
     return F, z, rec
 
 
-def a2_repair(F, z, M, lp, K, A, rng, n_steps=2000, tol=1e-6):
+def a2_repair(F, z, M, lp, K, A, rng, n_steps=2000, tol=1e-6, best_w=False):
     """Repair of a finished fit: the lightest component (one merged into an identical heavier one counts as weight 0)
     is moved to the under-covered set, weight 1 / K, and the whole mixture refitted; kept only if the KL falls by more
-    than tol. Stops at the first move that is not kept, at most K moves."""
+    than tol. Stops at the first move that is not kept, at most K moves. best_w (sec. 50.91): weight and sharpness from
+    place(), given the mixture without the moved component."""
     p = M.shape[1]; rec = []
     for _ in range(K):
         th = z[:K * p].reshape(K, p).copy(); lw = z[K * p:] - logsumexp(z[K * p:])
@@ -555,9 +583,13 @@ def a2_repair(F, z, M, lp, K, A, rng, n_steps=2000, tol=1e-6):
         w = np.zeros(K); w[keep] = wt
         s = int(np.argmin(w))
         i, r = under_covered(z, M, lp, K, (al[s] >= 0.5).astype(int), A, rng, n_steps)
-        th[s] = np.where(M[i] == 1, LOG9, -LOG9)
         oth = np.arange(K) != s
-        w[oth] *= (1 - 1 / K) / w[oth].sum(); w[s] = 1 / K
+        if best_w:
+            th[s], rho, r["F_start"], r["F_rest"], r["gain_rest"], r["sharp"] = place(th[oth], w[oth] / w[oth].sum(), i, M, lp)
+            r["w_start"] = rho
+        else:
+            th[s] = np.where(M[i] == 1, LOG9, -LOG9); rho = 1 / K
+        w[oth] *= (1 - rho) / w[oth].sum(); w[s] = rho
         F2, z2 = a2_run(np.concatenate([th.ravel(), np.maximum(np.log(np.maximum(w, 1e-300)), -39.0)]), M, lp, K)
         kept = bool(F2 < F - tol)
         rec.append(dict(F0=F, F=F2, kept=kept, moved_weight=float(np.exp(lw[s])), **r))
@@ -572,7 +604,8 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
     sec. 50.81. The tempered fits before repair are sec. 50.83's 'whole' arm (repair_kl_before: a check).
     Sec. 50.87: brep = build-up then repair (no tempering; before repair it is the 'build' arm, same search draws).
     which: run only these starts (0-4); the analysis joins the parts of a fit.
-    Sec. 50.88: early3, early4 = repair with every temperature before t = 1 stopped early (tolerance 1e-3, 1e-4 nats)."""
+    Sec. 50.88: early3, early4 = repair with every temperature before t = 1 stopped early (tolerance 1e-3, 1e-4 nats).
+    Sec. 50.91: brepw, early4w = brep, early4 with every placed component started at its best weight (place())."""
     Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
     p = Xs.shape[1]; om = 5 / p
     ex = em.exact_posterior(Xs, y, sigma, TAU, om)
@@ -590,24 +623,27 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
     def build(i, z0):
         F, z, rec = a2_build(z0, M, lp, K, A, srng(1, i), n_steps)
         return F, z, dict(steps=rec)
-    def repair_tol(tol):
+    def repair_tol(tol, best_w=False):
         def f(i, z0):
             e0 = EVALS[0]
             F0, z, traj, _ = a2_adaptive(z0, M, lp, K, tgt, ell, G, tol=tol)
             e1 = EVALS[0]
-            F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(2, i), n_steps)
+            F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(2, i), n_steps, best_w=best_w)
             return F, z, dict(before=F0, steps=rec, stages=len(traj), ev_temper=e1 - e0, ev_repair=EVALS[0] - e1)
         return f
-    def brep(i, z0):
-        F0, z, rec0 = a2_build(z0, M, lp, K, A, srng(1, i), n_steps)
-        F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(3, i), n_steps)
-        return F, z, dict(before=F0, build=rec0, steps=rec)
+    def build_repair(best_w=False):
+        def f(i, z0):
+            F0, z, rec0 = a2_build(z0, M, lp, K, A, srng(1, i), n_steps, best_w)
+            F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(3, i), n_steps, best_w=best_w)
+            return F, z, dict(before=F0, build=rec0, steps=rec)
+        return f
     which = list(range(n_each)) if which is None else list(which)
     row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, exact_n05=int((pex >= 0.05).sum()),
                topK_mass=float(np.sort(pex)[::-1][:K].sum()), starts=";".join(map(str, which)))
     recs = {}
-    for name, fit in dict(t003=temper(0.03), t03=temper(0.3), build=build, repair=repair_tol(None), brep=brep,
-                          early3=repair_tol(1e-3), early4=repair_tol(1e-4)).items():
+    for name, fit in dict(t003=temper(0.03), t03=temper(0.3), build=build, repair=repair_tol(None),
+                          brep=build_repair(), early3=repair_tol(1e-3), early4=repair_tol(1e-4),
+                          brepw=build_repair(True), early4w=repair_tol(1e-4, True)).items():
         if name not in (only or ("t003", "t03", "build", "repair")):
             continue
         t0 = time.perf_counter()
@@ -621,7 +657,7 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
         row[f"{name}_kl_starts"] = ";".join(f"{r[0]:.4f}" for r in res)
         row.update({f"{name}_{k}": v for k, v in
                     support_readout(1 / (1 + np.exp(-th)), ph - logsumexp(ph), G, ex).items()})
-        if name in ("repair", "brep", "early3", "early4"):
+        if name in ("repair", "brep", "early3", "early4", "brepw", "early4w"):
             row[f"{name}_kl_before"] = ";".join(f"{r[2]['before']:.4f}" for r in res)
         row[f"{name}_sec"] = time.perf_counter() - t0
         recs[name] = [r[2] for r in res]
@@ -657,6 +693,40 @@ def early_checks():
         pg.append(float(np.max(np.abs(np.clip(x - g, -lim, lim) - x))))
     ok["S3"] = pg[1] < max(10 * pg[0], 1e-5)
     print(f"S3 projected gradient at t = 1: full {pg[0]:.1e}, early {pg[1]:.1e} -> {'pass' if ok['S3'] else 'FAIL'}")
+    print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
+
+
+def place_checks():
+    """W1: for an unused component, place() starts below the old KL by at least half of the computed fall, on mixtures
+    stopped at different points (9 features). W2: the start KL it reports is the objective of the assembled mixture.
+    W3: on the fit that showed the flaw at 15 features (preterm 6, K 2) the added component is no longer dropped."""
+    ok = {}
+    Xs, y, sigma, G, cols, _ = design("diabetes", 1)
+    ex = em.exact_posterior(Xs[:, :9], y, sigma, TAU, 5 / 9)
+    M = ex["masks"].astype(float); lp = ex["logprob"]; p, K = 9, 2
+    r = np.random.default_rng(9); bad, err, n = 0, 0.0, 0
+    for rep in range(8):
+        z = np.concatenate([r.normal(0, 2, K * p), r.normal(0, 1, K)])
+        for tol in (1.0, 1e-2, None):
+            _, zz = a2_run(z, M, lp, K, tol=tol)
+            th = zz[:K * p].reshape(K, p); w = np.exp(zz[K * p:] - logsumexp(zz[K * p:]))
+            gain, _ = add_gain(log_q(zz, M, K), lp)
+            for i in np.argsort(-gain)[[0, 1, 5, 20]]:
+                if gain[i] < 1e-6:
+                    continue
+                t, rho, Fs, F, g, c = place(th, w, i, M, lp); n += 1
+                bad += int(Fs > F - g / 2)
+                za = np.concatenate([th.ravel(), t, np.log(np.maximum(w, 1e-17)) + np.log1p(-rho), [np.log(rho)]])
+                err = max(err, abs(a2_obj(za, M, lp, K + 1)[0] - Fs))
+    ok["W1"] = bad == 0 and n > 50; ok["W2"] = err < 1e-9
+    print(f"W1 starts at least half the computed fall below the old KL: {n - bad} of {n} -> {'pass' if ok['W1'] else 'FAIL'}")
+    print(f"W2 reported start KL = objective there: max |diff| {err:.1e} -> {'pass' if ok['W2'] else 'FAIL'}")
+    row, rec = run_fw("preterm", 6, 2, 3, only=("brep", "brepw"), which=[0])
+    b = rec["brepw"][0]["build"]
+    ok["W3"] = b[0]["F"] - b[1]["F"] >= b[1]["gain"] / 2
+    print(f"W3 preterm 6, K 2: adding the second component lowers the KL by {b[0]['F'] - b[1]['F']:.4f} (computed "
+          f"{b[1]['gain']:.4f}, start weight {b[1]['w_start']:.3f}, sharpness {b[1]['sharp']}); final {row['brepw_kl']:.4f} vs "
+          f"{row['brep_kl']:.4f} with fixed weights -> {'pass' if ok['W3'] else 'FAIL'}")
     print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
 
 
@@ -882,12 +952,13 @@ def main():
     ap.add_argument("--adaptive", action="store_true", help="sec. 50.83: rule-based schedule, whole and lik paths")
     ap.add_argument("--fine", action="store_true", help="sec. 50.83: also the 0.01-nats arms (15 features)")
     ap.add_argument("--arms", nargs="+", help="run only these arms (sec. 50.83: whole, lik, whole_fine, lik_fine; "
-                    "sec. 50.85, with --fw: t003, t03, build, repair; sec. 50.87: brep; sec. 50.88: early3, early4)")
+                    "sec. 50.85, with --fw: t003, t03, build, repair; sec. 50.87: brep; sec. 50.88: early3, early4; sec. 50.91: brepw, early4w)")
     ap.add_argument("--adaptive-check", dest="adaptive_check", metavar="REF_CSV",
                     help="sec. 50.83 checks A1-A3 (REF_CSV: sec. 50.81 A2S_g3_K2_diabetes.csv)")
     ap.add_argument("--fw", action="store_true", help="sec. 50.85: start temperature and search starts")
     ap.add_argument("--which", type=int, nargs="+", help="sec. 50.87, with --fw: run only these starts (0-4)")
     ap.add_argument("--early-check", dest="early_check", action="store_true", help="sec. 50.88 checks S1-S3")
+    ap.add_argument("--place-check", dest="place_check", action="store_true", help="sec. 50.91 checks W1-W3")
     ap.add_argument("--fw-check", dest="fw_check", metavar="REF_CSV",
                     help="sec. 50.85 checks F1-F4 (REF_CSV: sec. 50.83 A2A_g3_K2_diabetes.csv)")
     ap.add_argument("--out")
@@ -900,6 +971,8 @@ def main():
         adaptive_checks(a.adaptive_check); return
     if a.early_check:
         early_checks(); return
+    if a.place_check:
+        place_checks(); return
     if a.fw_check:
         fw_checks(a.fw_check); return
     rows = []

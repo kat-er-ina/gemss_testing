@@ -560,8 +560,76 @@ def early20(paths):
     print("VERDICT", {"early4": "PASS" if ok else "FAIL" if done else "incomplete"})
 
 
+def bestw(paths):
+    """Sec. 50.91 (rule fixed there): brepw and early4w (placed components started at their best weight), each at 15 and 20
+    features. PASS: within 0.02 nats of the overall best in >= 54 of 60, in at most 2 fits fewer than the exact repair,
+    and no lost step on an unused component (weight < 0.01, computed fall > 0.001, KL falls by less than half of it)."""
+    import json
+    files = lambda pat: [f for p in paths for f in sorted(glob.glob(os.path.join(p, pat)))]
+    key = ["dataset", "seed", "gsize", "K"]
+    read = lambda pat: pd.concat([pd.read_csv(f) for f in files(pat)], ignore_index=True)
+    mine = ("repair", "early4", "brep", "build", "early3", "t003", "t03", "early4w", "brepw")
+    d = _join(read("A2F_*.csv"), mine)
+    o = read("A2S_*.csv").groupby(key, as_index=False).first()
+    w = read("A2A_*.csv").groupby(key, as_index=False).first()
+    d = d.drop(columns="exact_n05").merge(o[key + ["cur_tv", "exact_n05"] + [f"{a}_kl" for a in ARMS]], on=key, how="left", validate="1:1")
+    d = d.merge(w[key + [f"{a}_kl" for a in NEW]], on=key, how="left", validate="1:1")
+    arms = [a for a in mine + NEW + ARMS if f"{a}_kl" in d]
+    best = d[[f"{a}_kl" for a in arms]].min(axis=1)
+    old = d[[f"{a}_kl" for a in arms if a not in ("early4w", "brepw")]].min(axis=1)
+    hit = {a: d[f"{a}_kl"] - best <= 0.02 for a in arms}
+    st = {}
+    for f in files("A2F_*.json"):
+        gs = int(os.path.basename(f).split("_")[1][1:])
+        for s, ar in json.load(open(f)).items():
+            for a, rs in ar.items():
+                for r in rs if a in mine else []:
+                    c = st.setdefault((gs, a), dict(sec=0.0, steps=0, lost=0, kept=0, adds=0, adds_lost=0, full=0))
+                    c["sec"] += r["sec"]
+                    if not isinstance(r.get("steps"), list):
+                        continue
+                    b = r.get("build", [])
+                    for u, v in zip(b[:-1], b[1:]):
+                        c["adds"] += 1; c["adds_lost"] += int(v["gain"] > 1e-3 and u["F"] - v["F"] < v["gain"] / 2)
+                    for x in r["steps"] if a not in ("build",) else []:
+                        c["steps"] += 1; c["kept"] += int(x["kept"])
+                        c["lost"] += int(x["moved_weight"] < 0.01 and x["gain"] > 1e-3 and x["F0"] - x["F"] < x["gain"] / 2)
+                    c["full"] += int(a != "build" and len(r["steps"]) > 0 and r["steps"][-1]["kept"])
+    verdict = {}
+    for gs, g in d.groupby("gsize"):
+        i = g.index; rows = []
+        for a in ("repair", "early4", "early4w", "brep", "brepw"):
+            if f"{a}_kl" not in g or not g[f"{a}_kl"].notna().any():
+                continue
+            one = np.array([[float(v) - b for v in str(t).split(";")] for t, b in zip(g[f"{a}_kl_starts"], best[i]) if str(t) != "nan"]) <= 0.02
+            c = st[gs, a]; e = g[g.exact_n05 >= g.K]
+            rows.append(dict(arm=a, n=int(g[f"{a}_kl"].notna().sum()), hits=int(hit[a][i].sum()),
+                             **{f"K{K}": int(hit[a][k.index].sum()) for K, k in g.groupby("K")}, one_start=float(one.mean()),
+                             mean_gap=float((g[f"{a}_kl"] - best[i]).mean()), tv=float(g[f"{a}_tv"].mean()),
+                             copies=f"{e[f'{a}_copies'].sum():.0f}/{e[f'{a}_live'].sum():.0f}", hours=c["sec"] / 3600 / len(g),
+                             steps=c["steps"], kept=c["kept"], lost=c["lost"], adds=c["adds"], adds_lost=c["adds_lost"], at_cap=c["full"]))
+        print(f"\n==== {5 * gs} features, {len(g)} fits; the new arms lower the best by > 0.02 nats in {int((old[i] - best[i] > 0.02).sum())} fits")
+        print(pd.DataFrame(rows).round(4).to_string(index=False))
+        for a, b in (("early4w", "early4"), ("brepw", "brep")):
+            if f"{a}_kl" not in g:
+                continue
+            h, n = hit[a][i], int(g[f"{a}_kl"].notna().sum()); c = st[gs, a]
+            r = dict(need54=int(h.sum()) >= 54, two_fewer=int(h.sum()) >= int(hit["repair"][i].sum()) - 2, none_lost=c["lost"] + c["adds_lost"] == 0)
+            verdict[f"{a} {5 * gs}"] = ("PASS" if all(r.values()) else "FAIL") if n == 60 else "incomplete"
+            tv = g.groupby(["K", "dataset"])[[f"{a}_tv", "cur_tv"]].mean()
+            print(f"  {a}: {r}; against {b}: gained {int((h & ~hit[b][i]).sum())}, lost {int((hit[b][i] & ~h).sum())}; against the exact repair: gained "
+                  f"{int((h & ~hit['repair'][i]).sum())}, lost {int((hit['repair'][i] & ~h).sum())}; group distance below the current family's in "
+                  f"{int((tv[f'{a}_tv'] < tv.cur_tv).sum())} of {len(tv)} cells")
+            for j in i[~h]:
+                print(f"    miss {d.at[j, 'dataset']} {d.at[j, 'seed']} K {d.at[j, 'K']}: gap {d.at[j, f'{a}_kl'] - best[j]:.3f} (exact repair {d.at[j, 'repair_kl'] - best[j]:.3f}, "
+                      f"{b} {d.at[j, f'{b}_kl'] - best[j]:.3f}); sets {d.at[j, f'{a}_comps']}")
+    print("\nVERDICT", verdict)
+
+
 if __name__ == "__main__":
-    if "--early20" in sys.argv:
+    if "--bestw" in sys.argv:
+        bestw([x for x in sys.argv[1:] if x != "--bestw"])
+    elif "--early20" in sys.argv:
         early20([x for x in sys.argv[1:] if x != "--early20"])
     elif "--early" in sys.argv:
         early([x for x in sys.argv[1:] if x != "--early"])
