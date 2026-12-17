@@ -563,7 +563,8 @@ def early20(paths):
 def bestw(paths):
     """Sec. 50.91 (rule fixed there): brepw and early4w (placed components started at their best weight), each at 15 and 20
     features. PASS: within 0.02 nats of the overall best in >= 54 of 60, in at most 2 fits fewer than the exact repair,
-    and no lost step on an unused component (weight < 0.01, computed fall > 0.001, KL falls by less than half of it)."""
+    and no lost step among those that started below the old KL (user decision 2026-12-17, sec. 50.92, before any 20-feature
+    result; as first written: weight < 0.01, computed fall > 0.001, KL falls by less than half of it = column 'lost')."""
     import json
     files = lambda pat: [f for p in paths for f in sorted(glob.glob(os.path.join(p, pat)))]
     key = ["dataset", "seed", "gsize", "K"]
@@ -616,7 +617,7 @@ def bestw(paths):
             if f"{a}_kl" not in g or not g[f"{a}_kl"].notna().any():
                 continue
             h, n = hit[a][i], int(g[f"{a}_kl"].notna().sum()); c = st[gs, a]
-            r = dict(need54=int(h.sum()) >= 54, two_fewer=int(h.sum()) >= int(hit["repair"][i].sum()) - 2, none_lost=c["lost"] + c["adds_lost"] == 0)
+            r = dict(need54=int(h.sum()) >= 54, two_fewer=int(h.sum()) >= int(hit["repair"][i].sum()) - 2, none_lost=c["below_rej"] + c["adds_lost"] == 0)
             verdict[f"{a} {5 * gs}"] = ("PASS" if all(r.values()) else "FAIL") if n == 60 else "incomplete"
             tv = g.groupby(["K", "dataset"])[[f"{a}_tv", "cur_tv"]].mean()
             print(f"  {a}: {r}; against {b}: gained {int((h & ~hit[b][i]).sum())}, lost {int((hit[b][i] & ~h).sum())}; against the exact repair: gained "
