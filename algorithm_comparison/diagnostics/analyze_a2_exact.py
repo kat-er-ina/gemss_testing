@@ -632,8 +632,48 @@ def bestw(paths):
     print("\nVERDICT", verdict)
 
 
+def confirm_new(paths):
+    """Sec. 50.98 (rule fixed there, before any of these fits): new problems (seeds 11-20) at 15 and 20 features.
+    Reference: lowest KL over exact repair, early4w, build-up with and without repair, and the starts from the exact
+    posterior. PASS, each size: within 0.02 nats of it in >= 54 of 60 fits and in at most 2 fits fewer than the exact
+    repair. Applied to the build-up alone; to the build-up with repair only if the build-up alone fails. The three public
+    data sets: reported, no rule."""
+    f = [x for p in paths for x in sorted(glob.glob(os.path.join(p, "A2F_*.csv")))]
+    arms = ("repair", "early4w", "brepw", "buildw", "post")
+    d = _join(pd.concat([pd.read_csv(x) for x in f], ignore_index=True), arms)
+    d = d[(d.seed >= 11) | (d.seed == 0)].reset_index(drop=True)
+    best = d[[f"{a}_kl" for a in arms]].min(axis=1); full = d[[f"{a}_kl" for a in arms]].notna().all(axis=1)
+    print(f"{len(d)} fits, {int((~full).sum())} incomplete" + (": " + str(d.loc[~full, ["dataset", "seed", "gsize", "K"]].values.tolist()) if (~full).any() else ""))
+    verdict = {}
+    for gs, g in d[full].groupby("gsize"):
+        i = g.index; rows = []
+        for a in arms:
+            gap = g[f"{a}_kl"] - best[i]
+            one = np.array([[float(v) - b for v in str(t).split(";")] for t, b in zip(g[f"{a}_kl_starts"], best[i])]) <= 0.02
+            e = g[g.exact_n05 >= g.K]
+            rows.append(dict(arm=a, n=len(g), hits=int((gap <= 0.02).sum()), **{f"K{K}": int((gap[k.index] <= 0.02).sum()) for K, k in g.groupby("K")},
+                             one_start=float(one.mean()), mean_gap=float(gap.mean()), max_gap=float(gap.max()), tv=float(g[f"{a}_tv"].mean()),
+                             copies=f"{e[f'{a}_copies'].sum():.0f}/{e[f'{a}_live'].sum():.0f}", hours=float(g[f"{a}_sec"].mean() / 3600),
+                             kl=float(g[f"{a}_kl"].median()), nsets=float(g[f"{a}_nsets"].median())))
+        r = pd.DataFrame(rows).set_index("arm")
+        print("\n==== " + (f"{5 * gs} features, {len(g)} fits" if gs > 1 else f"public data sets, {len(g)} fits (no rule)"))
+        print(r.round(4).to_string())
+        print("median number of single sets needed to match the build-up alone, by K:", g.groupby("K").buildw_nsets.median().to_dict(),
+              "; range", int(g.buildw_nsets.min()), "to", int(g.buildw_nsets.max()))
+        for a in ("buildw", "brepw"):
+            if gs > 1:
+                ok = r.hits[a] >= 54 and r.hits[a] >= r.hits["repair"] - 2
+                verdict[f"{a} {5 * gs}"] = ("PASS" if ok else "FAIL") if len(g) == 60 else "incomplete"
+            for j in i[(g[f"{a}_kl"] - best[i]) > 0.02]:
+                print(f"    {a} misses {d.at[j, 'dataset']} {d.at[j, 'seed']} K {d.at[j, 'K']}: gap {d.at[j, f'{a}_kl'] - best[j]:.3f}; others "
+                      + ", ".join(f"{b} {d.at[j, f'{b}_kl'] - best[j]:.3f}" for b in arms if b != a) + f"; sets {d.at[j, f'{a}_comps']}")
+    print("\nVERDICT", verdict)
+
+
 if __name__ == "__main__":
-    if "--bestw" in sys.argv:
+    if "--confirm-new" in sys.argv:
+        confirm_new([x for x in sys.argv[1:] if x != "--confirm-new"])
+    elif "--bestw" in sys.argv:
         bestw([x for x in sys.argv[1:] if x != "--bestw"])
     elif "--early20" in sys.argv:
         early20([x for x in sys.argv[1:] if x != "--early20"])

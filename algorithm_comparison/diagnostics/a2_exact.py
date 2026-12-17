@@ -41,7 +41,15 @@ K_DEF, TAU = 12, 1.0
 
 
 # ------------------------------------------------------------------------------------------------ designs
+PUBLIC = ("uscrime", "college", "hitters")                               # sec. 50.98: real responses (public_sets.py)
+
+
 def design(dataset, seed, gsize=3):
+    if dataset in PUBLIC:                                                # no planted groups: every feature its own group
+        import public_sets
+        Xs, y, sigma, _ = public_sets.load(dataset)
+        p = Xs.shape[1]
+        return Xs, y, sigma, [[j] for j in range(p)], list(range(p)), []
     import core_padding as cp
     from d_select import real_data
     from sklearn.preprocessing import StandardScaler
@@ -605,13 +613,24 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
     Sec. 50.87: brep = build-up then repair (no tempering; before repair it is the 'build' arm, same search draws).
     which: run only these starts (0-4); the analysis joins the parts of a fit.
     Sec. 50.88: early3, early4 = repair with every temperature before t = 1 stopped early (tolerance 1e-3, 1e-4 nats).
-    Sec. 50.91: brepw, early4w = brep, early4 with every placed component started at its best weight (place())."""
+    Sec. 50.91: brepw, early4w = brep, early4 with every placed component started at its best weight (place()).
+    Sec. 50.98: post = started from draws of the exact posterior (reference only; the draws of sec. 50.81); buildw =
+    brepw before its repair step, read out and timed separately; <arm>_nsets = number of single feature sets (the most
+    probable ones) whose best weighted list has a KL no larger than the arm's."""
+    if dataset in PUBLIC:
+        seed, gsize = 0, 1
     Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
     p = Xs.shape[1]; om = 5 / p
     ex = em.exact_posterior(Xs, y, sigma, TAU, om)
     M = ex["masks"].astype(float); lp = ex["logprob"]; pex = np.exp(lp)
     rng = np.random.default_rng((50081, seed, len(dataset), gsize))            # as run_starts: the random vectors first
     rand = [np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)]) for _ in range(n_each)]
+    post = []
+    for _ in range(n_each):                                                    # as run_starts: continues the same stream
+        idx = rng.choice(len(pex), K, p=pex / pex.sum())
+        post.append(np.concatenate([np.where(M[idx] == 1, LOG9, -LOG9).ravel(), np.zeros(K)]))
+    cum = np.cumsum(np.sort(pex)[::-1])
+    nsets = lambda F: int(np.searchsorted(cum, np.exp(-F)) + 1)
     A = np.abs(np.nan_to_num(np.corrcoef(Xs, rowvar=False))); np.fill_diagonal(A, 0.0)
     tgt, ell = temper_path(lp, M, om, "whole")
     srng = lambda arm, i: np.random.default_rng((50085, seed, len(dataset), gsize, K, arm, i))
@@ -633,9 +652,11 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
         return f
     def build_repair(best_w=False):
         def f(i, z0):
-            F0, z, rec0 = a2_build(z0, M, lp, K, A, srng(1, i), n_steps, best_w)
-            F, z, rec = a2_repair(F0, z, M, lp, K, A, srng(3, i), n_steps, best_w=best_w)
-            return F, z, dict(before=F0, build=rec0, steps=rec)
+            t0 = time.perf_counter()
+            F0, zb, rec0 = a2_build(z0, M, lp, K, A, srng(1, i), n_steps, best_w)
+            tb = time.perf_counter() - t0
+            F, z, rec = a2_repair(F0, zb, M, lp, K, A, srng(3, i), n_steps, best_w=best_w)
+            return F, z, dict(before=F0, build=rec0, steps=rec, sec_build=round(tb, 1), z_build=[round(float(v), 5) for v in zb])
         return f
     which = list(range(n_each)) if which is None else list(which)
     row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, exact_n05=int((pex >= 0.05).sum()),
@@ -643,7 +664,8 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
     recs = {}
     for name, fit in dict(t003=temper(0.03), t03=temper(0.3), build=build, repair=repair_tol(None),
                           brep=build_repair(), early3=repair_tol(1e-3), early4=repair_tol(1e-4),
-                          brepw=build_repair(True), early4w=repair_tol(1e-4, True)).items():
+                          brepw=build_repair(True), early4w=repair_tol(1e-4, True),
+                          post=lambda i, z0: (*a2_run(post[i], M, lp, K)[:2], {})).items():
         if name not in (only or ("t003", "t03", "build", "repair")):
             continue
         t0 = time.perf_counter()
@@ -660,6 +682,13 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
         if name in ("repair", "brep", "early3", "early4", "brepw", "early4w"):
             row[f"{name}_kl_before"] = ";".join(f"{r[2]['before']:.4f}" for r in res)
         row[f"{name}_sec"] = time.perf_counter() - t0
+        row[f"{name}_nsets"] = nsets(F)
+        if name == "brepw":
+            b = min((r[2] for r in res), key=lambda c: c["before"]); zb = np.array(b["z_build"])
+            row["buildw_kl"], row["buildw_kl_starts"] = b["before"], row["brepw_kl_before"]
+            row.update({f"buildw_{k}": v for k, v in support_readout(1 / (1 + np.exp(-zb[:K * p].reshape(K, p))),
+                                                                     zb[K * p:] - logsumexp(zb[K * p:]), G, ex).items()})
+            row["buildw_sec"] = float(sum(r[2]["sec_build"] for r in res)); row["buildw_nsets"] = nsets(b["before"])
         recs[name] = [r[2] for r in res]
     return row, recs
 
@@ -942,7 +971,7 @@ def run_one(dataset, seed, K, gsize=3, n_starts=20):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--dataset", choices=["diabetes", "preterm"])
+    ap.add_argument("--dataset", choices=["diabetes", "preterm", *PUBLIC])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
     ap.add_argument("--K", type=int, default=K_DEF)
     ap.add_argument("--group-size", dest="gsize", type=int, default=3, help="sec. 50.79: 4 -> 20 features")
