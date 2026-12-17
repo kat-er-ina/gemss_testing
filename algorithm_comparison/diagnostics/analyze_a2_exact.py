@@ -396,6 +396,7 @@ def confirm(paths):
     cols = lambda arms: [f"{a}_{c}" for a in arms for c in ("kl", "kl_starts", "comps", "tv", "copies", "live", "sec")]
     d = out.merge(old[key + ["cur_tv"] + cols(ARMS)], on=key, how="left", validate="1:1")
     d = d.merge(ad[key + cols(NEW)], on=key, how="left", validate="1:1")
+    d["exact_n05"] = d[key].merge(old[key + ["exact_n05"]], on=key, how="left").exact_n05.values  # absent in the 20-feature A2F files
     print("fits", d.groupby(["gsize", "K"]).size().to_dict())
     same = lambda a, b: f"{int((d[a] == d[b]).sum())} of {int((d[a].notna() & d[b].notna()).sum())}"
     print("before repair = sec. 50.83 whole:", same("repair_kl_before", "whole_kl_starts"),
