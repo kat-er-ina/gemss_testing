@@ -584,7 +584,7 @@ def bestw(paths):
         for s, ar in json.load(open(f)).items():
             for a, rs in ar.items():
                 for r in rs if a in mine else []:
-                    c = st.setdefault((gs, a), dict(steps=0, lost=0, kept=0, adds=0, adds_lost=0, full=0))
+                    c = st.setdefault((gs, a), dict(steps=0, lost=0, kept=0, adds=0, adds_lost=0, full=0, below=0, below_rej=0))
                     if not isinstance(r.get("steps"), list):
                         continue
                     b = r.get("build", [])
@@ -593,6 +593,9 @@ def bestw(paths):
                     for x in r["steps"] if a not in ("build",) else []:
                         c["steps"] += 1; c["kept"] += int(x["kept"])
                         c["lost"] += int(x["moved_weight"] < 0.01 and x["gain"] > 1e-3 and x["F0"] - x["F"] < x["gain"] / 2)
+                        if "F_start" in x:                             # added after the 15-feature half: the guaranteed steps
+                            c["below"] += int(x["F_start"] < x["F0"] - 1e-6)
+                            c["below_rej"] += int(x["F_start"] < x["F0"] - 1e-6 and not x["kept"])
                     c["full"] += int(a != "build" and len(r["steps"]) > 0 and r["steps"][-1]["kept"])
     verdict = {}
     for gs, g in d.groupby("gsize"):
@@ -610,7 +613,7 @@ def bestw(paths):
         print(f"\n==== {5 * gs} features, {len(g)} fits; the new arms lower the best by > 0.02 nats in {int((old[i] - best[i] > 0.02).sum())} fits")
         print(pd.DataFrame(rows).round(4).to_string(index=False))
         for a, b in (("early4w", "early4"), ("brepw", "brep")):
-            if f"{a}_kl" not in g:
+            if f"{a}_kl" not in g or not g[f"{a}_kl"].notna().any():
                 continue
             h, n = hit[a][i], int(g[f"{a}_kl"].notna().sum()); c = st[gs, a]
             r = dict(need54=int(h.sum()) >= 54, two_fewer=int(h.sum()) >= int(hit["repair"][i].sum()) - 2, none_lost=c["lost"] + c["adds_lost"] == 0)
@@ -619,6 +622,9 @@ def bestw(paths):
             print(f"  {a}: {r}; against {b}: gained {int((h & ~hit[b][i]).sum())}, lost {int((hit[b][i] & ~h).sum())}; against the exact repair: gained "
                   f"{int((h & ~hit['repair'][i]).sum())}, lost {int((hit['repair'][i] & ~h).sum())}; group distance below the current family's in "
                   f"{int((tv[f'{a}_tv'] < tv.cur_tv).sum())} of {len(tv)} cells")
+            bf = np.array([[float(v) - m for v in str(t).split(";")] for t, m in zip(g[f"{a}_kl_before"], best[i]) if str(t) != "nan"])
+            print(f"     steps that started below the old KL: {c['below']}, rejected {c['below_rej']}; before the repair step: within 0.02 in "
+                  f"{int((bf.min(1) <= 0.02).sum())} fits, one start {(bf <= 0.02).mean():.1%}")
             for j in i[~h]:
                 print(f"    miss {d.at[j, 'dataset']} {d.at[j, 'seed']} K {d.at[j, 'K']}: gap {d.at[j, f'{a}_kl'] - best[j]:.3f} (exact repair {d.at[j, 'repair_kl'] - best[j]:.3f}, "
                       f"{b} {d.at[j, f'{b}_kl'] - best[j]:.3f}); sets {d.at[j, f'{a}_comps']}")
