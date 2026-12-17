@@ -584,8 +584,7 @@ def bestw(paths):
         for s, ar in json.load(open(f)).items():
             for a, rs in ar.items():
                 for r in rs if a in mine else []:
-                    c = st.setdefault((gs, a), dict(sec=0.0, steps=0, lost=0, kept=0, adds=0, adds_lost=0, full=0))
-                    c["sec"] += r["sec"]
+                    c = st.setdefault((gs, a), dict(steps=0, lost=0, kept=0, adds=0, adds_lost=0, full=0))
                     if not isinstance(r.get("steps"), list):
                         continue
                     b = r.get("build", [])
@@ -606,7 +605,7 @@ def bestw(paths):
             rows.append(dict(arm=a, n=int(g[f"{a}_kl"].notna().sum()), hits=int(hit[a][i].sum()),
                              **{f"K{K}": int(hit[a][k.index].sum()) for K, k in g.groupby("K")}, one_start=float(one.mean()),
                              mean_gap=float((g[f"{a}_kl"] - best[i]).mean()), tv=float(g[f"{a}_tv"].mean()),
-                             copies=f"{e[f'{a}_copies'].sum():.0f}/{e[f'{a}_live'].sum():.0f}", hours=c["sec"] / 3600 / len(g),
+                             copies=f"{e[f'{a}_copies'].sum():.0f}/{e[f'{a}_live'].sum():.0f}", hours=float(g[f"{a}_sec"].mean() / 3600),
                              steps=c["steps"], kept=c["kept"], lost=c["lost"], adds=c["adds"], adds_lost=c["adds_lost"], at_cap=c["full"]))
         print(f"\n==== {5 * gs} features, {len(g)} fits; the new arms lower the best by > 0.02 nats in {int((old[i] - best[i] > 0.02).sum())} fits")
         print(pd.DataFrame(rows).round(4).to_string(index=False))
