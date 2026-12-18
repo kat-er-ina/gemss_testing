@@ -1,0 +1,26 @@
+K 10 lambda 0:  sets paper 4.22 ours 3.44 [2.73, 4.20] undecidable;  share paper 0.57 ours 0.32 [0.17, 0.52] undecidable;  mode paper 88 ours 49.95 [21.00, 81.00] undecidable;
+K 10 lambda 1:  sets paper 8.98 ours 5.76 [5.08, 6.49] FAIL;  share paper 0.77 ours 0.42 [0.22, 0.62] FAIL;  mode paper 97 ours 64.60 [27.00, 93.00] undecidable;
+K 10 lambda 2:  sets paper 9.97 ours 8.24 [7.91, 8.57] FAIL;  share paper 0.7 ours 0.47 [0.25, 0.67] undecidable;  mode paper 95 ours 67.95 [34.00, 93.00] undecidable;
+K 10 lambda 3:  sets paper 10 ours 9.36 [9.19, 9.49] undecidable;  share paper 0.66 ours 0.43 [0.24, 0.65] undecidable;  mode paper 91 ours 61.90 [30.00, 91.00] pass;
+K 50 lambda 0:  sets paper 9.26 ours 6.75 [5.17, 8.70] undecidable;  share paper 0.76 ours 0.49 [0.30, 0.67] FAIL;  mode paper 99 ours 67.90 [39.00, 92.00] undecidable;
+K 50 lambda 1:  sets paper 33.51 ours 18.34 [16.13, 21.91] FAIL;  share paper 0.94 ours 0.66 [0.48, 0.80] FAIL;  mode paper 100 ours 85.45 [66.00, 96.00] undecidable;
+K 50 lambda 2:  sets paper 46.93 ours 32.06 [29.87, 34.69] FAIL;  share paper 0.93 ours 0.72 [0.53, 0.86] undecidable;  mode paper 100 ours 88.20 [66.00, 97.00] undecidable;
+K 50 lambda 3:  sets paper 48.77 ours 41.58 [40.42, 42.99] FAIL;  share paper 0.9 ours 0.70 [0.51, 0.85] undecidable;  mode paper 100 ours 83.35 [62.00, 96.00] undecidable;
+K 100 lambda 0:  sets paper 12.03 ours 8.37 [6.27, 11.33] undecidable;  share paper 0.82 ours 0.55 [0.39, 0.71] FAIL;  mode paper 99 ours 74.25 [49.00, 94.00] undecidable;
+K 100 lambda 1:  sets paper 59.33 ours 29.04 [25.15, 34.63] FAIL;  share paper 0.97 ours 0.74 [0.59, 0.86] FAIL;  mode paper 100 ours 91.35 [76.00, 98.00] undecidable;
+K 100 lambda 2:  sets paper 89.16 ours 56.14 [53.23, 59.94] FAIL;  share paper 0.97 ours 0.81 [0.68, 0.91] undecidable;  mode paper 100 ours 94.55 [83.00, 99.00] undecidable;
+K 100 lambda 3:  sets paper 95.7 ours 77.29 [75.26, 80.21] FAIL;  share paper 0.96 ours 0.82 [0.69, 0.92] undecidable;  mode paper 100 ours 94.30 [82.00, 99.00] undecidable;
+C1 {'undecidable': 7, 'FAIL': 5} -> fail
+C2 {'FAIL': 8, 'undecidable': 4} -> fail
+C3 K 10: lambda 1 minus 0: 0.102 +- 0.011
+C3 K 50: lambda 1 minus 0: 0.169 +- 0.014
+C3 K 100: lambda 1 minus 0: 0.196 +- 0.015
+C4 K 10: lambda 1 minus 2: -0.046 +- 0.006 ; 2 minus 3: 0.035 +- 0.008
+           empty  full     top
+b                             
+1.0  0.1  0.0027   0.0  0.1497
+     0.5  0.0658   0.0  0.2474
+     0.9  0.4118   0.0  0.4720
+12.0 0.1  0.0153   0.0  0.2022
+     0.5  0.2115   0.0  0.3839
+     0.9  0.6417   0.0  0.6531

@@ -1,0 +1,100 @@
+
+#### _D1
+K 10 lambda 0:  sets paper 4.22 ours 3.27 [2.82, 3.72] FAIL;  share paper 0.57 ours 0.47 [0.32, 0.69] pass;  mode paper 88 ours 66.40 [43.00, 93.00] pass;
+K 10 lambda 1:  sets paper 8.98 ours 5.03 [4.56, 5.44] FAIL;  share paper 0.77 ours 0.56 [0.42, 0.74] undecidable;  mode paper 97 ours 78.40 [59.00, 95.00] undecidable;
+K 10 lambda 2:  sets paper 9.97 ours 7.59 [7.27, 7.98] FAIL;  share paper 0.7 ours 0.64 [0.51, 0.80] pass;  mode paper 95 ours 83.80 [71.00, 97.00] pass;
+K 10 lambda 3:  sets paper 10 ours 9.02 [8.85, 9.16] undecidable;  share paper 0.66 ours 0.62 [0.47, 0.81] pass;  mode paper 91 ours 80.10 [63.00, 96.00] pass;
+K 50 lambda 0:  sets paper 9.26 ours 6.23 [5.31, 6.93] FAIL;  share paper 0.76 ours 0.65 [0.53, 0.81] pass;  mode paper 99 ours 82.25 [68.00, 97.00] undecidable;
+K 50 lambda 1:  sets paper 33.51 ours 14.88 [13.27, 16.65] FAIL;  share paper 0.94 ours 0.78 [0.70, 0.88] undecidable;  mode paper 100 ours 92.90 [87.00, 100.00] pass;
+K 50 lambda 2:  sets paper 46.93 ours 27.82 [26.12, 29.86] FAIL;  share paper 0.93 ours 0.86 [0.81, 0.93] pass;  mode paper 100 ours 96.40 [93.00, 100.00] pass;
+K 50 lambda 3:  sets paper 48.77 ours 38.36 [36.31, 39.70] FAIL;  share paper 0.9 ours 0.86 [0.80, 0.93] pass;  mode paper 100 ours 94.75 [90.00, 100.00] pass;
+K 100 lambda 0:  sets paper 12.03 ours 7.61 [6.42, 8.64] FAIL;  share paper 0.82 ours 0.70 [0.62, 0.82] pass;  mode paper 99 ours 85.95 [75.00, 96.00] undecidable;
+K 100 lambda 1:  sets paper 59.33 ours 23.09 [20.73, 25.36] FAIL;  share paper 0.97 ours 0.85 [0.78, 0.92] undecidable;  mode paper 100 ours 95.85 [91.00, 100.00] pass;
+K 100 lambda 2:  sets paper 89.16 ours 47.95 [45.74, 50.31] FAIL;  share paper 0.97 ours 0.91 [0.88, 0.95] undecidable;  mode paper 100 ours 98.25 [94.00, 100.00] pass;
+K 100 lambda 3:  sets paper 95.7 ours 69.86 [68.14, 71.43] FAIL;  share paper 0.96 ours 0.93 [0.90, 0.96] pass;  mode paper 100 ours 98.40 [95.00, 100.00] pass;
+C1 {'pass': 8, 'undecidable': 4} -> fail
+C2 {'FAIL': 11, 'undecidable': 1} -> fail
+C3 K 10: lambda 1 minus 0: 0.093 +- 0.010
+C3 K 50: lambda 1 minus 0: 0.121 +- 0.015
+C3 K 100: lambda 1 minus 0: 0.141 +- 0.013
+C4 K 10: lambda 1 minus 2: -0.080 +- 0.006 ; 2 minus 3: 0.023 +- 0.007
+
+#### _D2
+K 10 lambda 0:  sets paper 4.22 ours 3.14 [2.44, 3.81] undecidable;  share paper 0.57 ours 0.50 [0.34, 0.69] pass;  mode paper 88 ours 68.80 [49.00, 91.00] pass;
+K 10 lambda 1:  sets paper 8.98 ours 4.96 [4.40, 5.67] FAIL;  share paper 0.77 ours 0.60 [0.39, 0.78] pass;  mode paper 97 ours 80.85 [57.00, 96.00] undecidable;
+K 10 lambda 2:  sets paper 9.97 ours 7.51 [7.10, 7.95] FAIL;  share paper 0.7 ours 0.68 [0.48, 0.84] pass;  mode paper 95 ours 85.60 [67.00, 97.00] pass;
+K 10 lambda 3:  sets paper 10 ours 8.99 [8.78, 9.14] undecidable;  share paper 0.66 ours 0.66 [0.45, 0.83] pass;  mode paper 91 ours 82.70 [58.00, 98.00] pass;
+K 50 lambda 0:  sets paper 9.26 ours 5.84 [4.27, 7.28] FAIL;  share paper 0.76 ours 0.69 [0.51, 0.83] pass;  mode paper 99 ours 84.30 [64.00, 99.00] pass;
+K 50 lambda 1:  sets paper 33.51 ours 14.64 [12.69, 17.99] FAIL;  share paper 0.94 ours 0.80 [0.65, 0.91] undecidable;  mode paper 100 ours 93.75 [78.00, 99.00] undecidable;
+K 50 lambda 2:  sets paper 46.93 ours 27.64 [25.20, 29.98] FAIL;  share paper 0.93 ours 0.88 [0.76, 0.96] pass;  mode paper 100 ours 97.20 [90.00, 100.00] pass;
+K 50 lambda 3:  sets paper 48.77 ours 38.25 [36.42, 39.94] FAIL;  share paper 0.9 ours 0.88 [0.75, 0.96] pass;  mode paper 100 ours 95.90 [85.00, 100.00] pass;
+K 100 lambda 0:  sets paper 12.03 ours 7.07 [5.05, 9.33] FAIL;  share paper 0.82 ours 0.73 [0.59, 0.85] pass;  mode paper 99 ours 87.60 [75.00, 98.00] undecidable;
+K 100 lambda 1:  sets paper 59.33 ours 22.71 [19.85, 27.27] FAIL;  share paper 0.97 ours 0.87 [0.74, 0.94] undecidable;  mode paper 100 ours 96.25 [86.00, 100.00] pass;
+K 100 lambda 2:  sets paper 89.16 ours 47.60 [44.69, 51.56] FAIL;  share paper 0.97 ours 0.93 [0.84, 0.97] pass;  mode paper 100 ours 98.60 [94.00, 100.00] pass;
+K 100 lambda 3:  sets paper 95.7 ours 70.41 [68.72, 72.80] FAIL;  share paper 0.96 ours 0.94 [0.86, 0.98] pass;  mode paper 100 ours 98.90 [96.00, 100.00] pass;
+C1 {'pass': 10, 'undecidable': 2} -> pass
+C2 {'FAIL': 10, 'undecidable': 2} -> fail
+C3 K 10: lambda 1 minus 0: 0.097 +- 0.011
+C3 K 50: lambda 1 minus 0: 0.120 +- 0.014
+C3 K 100: lambda 1 minus 0: 0.135 +- 0.014
+C4 K 10: lambda 1 minus 2: -0.076 +- 0.007 ; 2 minus 3: 0.017 +- 0.006
+
+#### _D3
+K 10 lambda 0:  sets paper 4.22 ours 3.14 [2.44, 3.81] undecidable;  share paper 0.57 ours 0.50 [0.34, 0.69] pass;  mode paper 88 ours 68.80 [49.00, 91.00] pass;
+K 10 lambda 1:  sets paper 8.98 ours 4.35 [3.83, 5.20] FAIL;  share paper 0.77 ours 0.56 [0.37, 0.74] undecidable;  mode paper 97 ours 75.70 [53.00, 95.00] undecidable;
+K 10 lambda 2:  sets paper 9.97 ours 7.05 [6.49, 7.76] FAIL;  share paper 0.7 ours 0.66 [0.47, 0.83] pass;  mode paper 95 ours 86.20 [67.00, 99.00] pass;
+K 10 lambda 3:  sets paper 10 ours 9.12 [8.91, 9.34] undecidable;  share paper 0.66 ours 0.66 [0.45, 0.83] pass;  mode paper 91 ours 82.95 [59.00, 98.00] pass;
+K 50 lambda 0:  sets paper 9.26 ours 5.84 [4.27, 7.28] FAIL;  share paper 0.76 ours 0.69 [0.51, 0.83] pass;  mode paper 99 ours 84.30 [64.00, 99.00] pass;
+K 50 lambda 1:  sets paper 33.51 ours 12.23 [9.96, 15.93] FAIL;  share paper 0.94 ours 0.77 [0.62, 0.89] undecidable;  mode paper 100 ours 91.45 [76.00, 99.00] undecidable;
+K 50 lambda 2:  sets paper 46.93 ours 26.60 [23.95, 29.40] FAIL;  share paper 0.93 ours 0.88 [0.76, 0.95] pass;  mode paper 100 ours 97.30 [90.00, 100.00] pass;
+K 50 lambda 3:  sets paper 48.77 ours 38.63 [36.56, 40.33] FAIL;  share paper 0.9 ours 0.88 [0.74, 0.96] pass;  mode paper 100 ours 95.60 [83.00, 100.00] pass;
+K 100 lambda 0:  sets paper 12.03 ours 7.07 [5.05, 9.33] FAIL;  share paper 0.82 ours 0.73 [0.59, 0.85] pass;  mode paper 99 ours 87.60 [75.00, 98.00] undecidable;
+K 100 lambda 1:  sets paper 59.33 ours 18.70 [15.27, 23.77] FAIL;  share paper 0.97 ours 0.84 [0.72, 0.93] undecidable;  mode paper 100 ours 95.55 [85.00, 100.00] pass;
+K 100 lambda 2:  sets paper 89.16 ours 46.59 [43.06, 51.19] FAIL;  share paper 0.97 ours 0.93 [0.84, 0.97] pass;  mode paper 100 ours 98.70 [94.00, 100.00] pass;
+K 100 lambda 3:  sets paper 95.7 ours 70.94 [68.29, 73.90] FAIL;  share paper 0.96 ours 0.94 [0.87, 0.98] pass;  mode paper 100 ours 98.90 [96.00, 100.00] pass;
+C1 {'pass': 9, 'undecidable': 3} -> fail
+C2 {'FAIL': 10, 'undecidable': 2} -> fail
+C3 K 10: lambda 1 minus 0: 0.053 +- 0.009
+C3 K 50: lambda 1 minus 0: 0.088 +- 0.011
+C3 K 100: lambda 1 minus 0: 0.113 +- 0.012
+C4 K 10: lambda 1 minus 2: -0.107 +- 0.012 ; 2 minus 3: 0.006 +- 0.007
+
+#### _D4
+K 10 lambda 0:  sets paper 4.22 ours 3.14 [2.44, 3.81] undecidable;  share paper 0.57 ours 0.50 [0.34, 0.69] pass;  mode paper 88 ours 68.80 [49.00, 91.00] pass;
+K 10 lambda 1:  sets paper 8.98 ours 4.95 [4.40, 5.67] FAIL;  share paper 0.77 ours 0.60 [0.39, 0.78] pass;  mode paper 97 ours 80.75 [56.00, 97.00] pass;
+K 10 lambda 2:  sets paper 9.97 ours 7.52 [7.13, 7.96] FAIL;  share paper 0.7 ours 0.68 [0.49, 0.85] pass;  mode paper 95 ours 86.00 [68.00, 99.00] pass;
+K 10 lambda 3:  sets paper 10 ours 9.00 [8.81, 9.17] undecidable;  share paper 0.66 ours 0.66 [0.45, 0.83] pass;  mode paper 91 ours 82.45 [59.00, 98.00] pass;
+K 50 lambda 0:  sets paper 9.26 ours 5.84 [4.27, 7.28] FAIL;  share paper 0.76 ours 0.69 [0.51, 0.83] pass;  mode paper 99 ours 84.30 [64.00, 99.00] pass;
+K 50 lambda 1:  sets paper 33.51 ours 14.58 [12.72, 17.90] FAIL;  share paper 0.94 ours 0.81 [0.66, 0.91] undecidable;  mode paper 100 ours 94.10 [80.00, 99.00] undecidable;
+K 50 lambda 2:  sets paper 46.93 ours 31.37 [30.91, 32.30] FAIL;  share paper 0.93 ours 0.88 [0.77, 0.96] pass;  mode paper 100 ours 97.05 [90.00, 100.00] pass;
+K 50 lambda 3:  sets paper 48.77 ours 41.96 [41.66, 42.56] FAIL;  share paper 0.9 ours 0.88 [0.74, 0.96] pass;  mode paper 100 ours 95.45 [84.00, 100.00] pass;
+K 100 lambda 0:  sets paper 12.03 ours 7.07 [5.05, 9.33] FAIL;  share paper 0.82 ours 0.73 [0.59, 0.85] pass;  mode paper 99 ours 87.60 [75.00, 98.00] undecidable;
+K 100 lambda 1:  sets paper 59.33 ours 22.59 [19.61, 27.09] FAIL;  share paper 0.97 ours 0.87 [0.75, 0.94] undecidable;  mode paper 100 ours 96.50 [87.00, 100.00] pass;
+K 100 lambda 2:  sets paper 89.16 ours 72.54 [70.13, 76.61] FAIL;  share paper 0.97 ours 0.94 [0.85, 0.98] pass;  mode paper 100 ours 98.60 [94.00, 100.00] pass;
+K 100 lambda 3:  sets paper 95.7 ours 86.59 [84.82, 89.56] undecidable;  share paper 0.96 ours 0.94 [0.87, 0.98] pass;  mode paper 100 ours 98.80 [96.00, 100.00] pass;
+C1 {'pass': 10, 'undecidable': 2} -> pass
+C2 {'FAIL': 9, 'undecidable': 3} -> fail
+C3 K 10: lambda 1 minus 0: 0.096 +- 0.011
+C3 K 50: lambda 1 minus 0: 0.121 +- 0.015
+C3 K 100: lambda 1 minus 0: 0.136 +- 0.014
+C4 K 10: lambda 1 minus 2: -0.079 +- 0.007 ; 2 minus 3: 0.022 +- 0.007
+
+#### _D5
+K 10 lambda 0:  sets paper 4.22 ours 4.01 [3.35, 4.47] pass;  share paper 0.57 ours 0.10 [0.06, 0.15] FAIL;  mode paper 88 ours 14.25 [6.00, 24.00] FAIL;
+K 10 lambda 1:  sets paper 8.98 ours 8.93 [8.48, 9.26] pass;  share paper 0.77 ours 0.20 [0.14, 0.26] FAIL;  mode paper 97 ours 32.15 [16.00, 45.00] FAIL;
+K 10 lambda 2:  sets paper 9.97 ours 9.99 [9.97, 10.00] pass;  share paper 0.7 ours 0.15 [0.10, 0.19] FAIL;  mode paper 95 ours 19.80 [9.00, 30.00] FAIL;
+K 10 lambda 3:  sets paper 10 ours 10.00 [10.00, 10.00] pass;  share paper 0.66 ours 0.13 [0.08, 0.18] FAIL;  mode paper 91 ours 17.00 [8.00, 25.00] FAIL;
+K 50 lambda 0:  sets paper 9.26 ours 8.45 [6.39, 10.31] pass;  share paper 0.76 ours 0.20 [0.15, 0.28] FAIL;  mode paper 99 ours 29.65 [18.00, 47.00] FAIL;
+K 50 lambda 1:  sets paper 33.51 ours 33.11 [31.23, 34.98] pass;  share paper 0.94 ours 0.47 [0.37, 0.56] FAIL;  mode paper 100 ours 75.80 [57.00, 92.00] undecidable;
+K 50 lambda 2:  sets paper 46.93 ours 47.48 [46.68, 47.95] pass;  share paper 0.93 ours 0.43 [0.36, 0.51] FAIL;  mode paper 100 ours 60.15 [44.00, 76.00] FAIL;
+K 50 lambda 3:  sets paper 48.77 ours 49.37 [49.16, 49.51] undecidable;  share paper 0.9 ours 0.34 [0.28, 0.42] FAIL;  mode paper 100 ours 43.75 [35.00, 60.00] FAIL;
+K 100 lambda 0:  sets paper 12.03 ours 10.71 [7.81, 12.88] pass;  share paper 0.82 ours 0.26 [0.22, 0.32] FAIL;  mode paper 99 ours 40.60 [32.00, 53.00] FAIL;
+K 100 lambda 1:  sets paper 59.33 ours 55.41 [51.09, 58.89] undecidable;  share paper 0.97 ours 0.59 [0.48, 0.66] FAIL;  mode paper 100 ours 89.75 [75.00, 99.00] undecidable;
+K 100 lambda 2:  sets paper 89.16 ours 90.08 [87.55, 92.10] pass;  share paper 0.97 ours 0.61 [0.52, 0.69] FAIL;  mode paper 100 ours 83.30 [72.00, 94.00] undecidable;
+K 100 lambda 3:  sets paper 95.7 ours 98.02 [97.26, 98.46] undecidable;  share paper 0.96 ours 0.49 [0.43, 0.56] FAIL;  mode paper 100 ours 62.05 [50.00, 74.00] FAIL;
+C1 {'FAIL': 12} -> fail
+C2 {'pass': 9, 'undecidable': 3} -> fail
+C3 K 10: lambda 1 minus 0: 0.097 +- 0.008
+C3 K 50: lambda 1 minus 0: 0.269 +- 0.018
+C3 K 100: lambda 1 minus 0: 0.328 +- 0.015
+C4 K 10: lambda 1 minus 2: 0.049 +- 0.006 ; 2 minus 3: 0.018 +- 0.003

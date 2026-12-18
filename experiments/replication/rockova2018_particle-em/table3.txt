@@ -1,0 +1,19 @@
+K 10 lambda 0:  sets paper 4.22 ours 3.14 [2.44, 3.81] undecidable;  share paper 0.57 ours 0.50 [0.34, 0.69] pass;  mode paper 88 ours 68.80 [49.00, 91.00] pass;
+K 10 lambda 1:  sets paper 8.98 ours 4.95 [4.40, 5.67] FAIL;  share paper 0.77 ours 0.60 [0.39, 0.78] pass;  mode paper 97 ours 80.75 [56.00, 97.00] pass;
+K 10 lambda 2:  sets paper 9.97 ours 7.52 [7.13, 7.96] FAIL;  share paper 0.7 ours 0.68 [0.49, 0.85] pass;  mode paper 95 ours 86.00 [68.00, 99.00] pass;
+K 10 lambda 3:  sets paper 10 ours 9.00 [8.81, 9.17] undecidable;  share paper 0.66 ours 0.66 [0.45, 0.83] pass;  mode paper 91 ours 82.45 [59.00, 98.00] pass;
+K 50 lambda 0:  sets paper 9.26 ours 5.84 [4.27, 7.28] FAIL;  share paper 0.76 ours 0.69 [0.51, 0.83] pass;  mode paper 99 ours 84.30 [64.00, 99.00] pass;
+K 50 lambda 1:  sets paper 33.51 ours 14.58 [12.72, 17.90] FAIL;  share paper 0.94 ours 0.81 [0.66, 0.91] undecidable;  mode paper 100 ours 94.10 [80.00, 99.00] undecidable;
+K 50 lambda 2:  sets paper 46.93 ours 27.49 [25.24, 29.82] FAIL;  share paper 0.93 ours 0.88 [0.76, 0.96] pass;  mode paper 100 ours 97.05 [90.00, 100.00] pass;
+K 50 lambda 3:  sets paper 48.77 ours 38.08 [36.13, 39.78] FAIL;  share paper 0.9 ours 0.88 [0.74, 0.96] pass;  mode paper 100 ours 95.45 [84.00, 100.00] pass;
+K 100 lambda 0:  sets paper 12.03 ours 7.07 [5.05, 9.33] FAIL;  share paper 0.82 ours 0.73 [0.59, 0.85] pass;  mode paper 99 ours 87.60 [75.00, 98.00] undecidable;
+K 100 lambda 1:  sets paper 59.33 ours 22.59 [19.61, 27.09] FAIL;  share paper 0.97 ours 0.87 [0.75, 0.94] undecidable;  mode paper 100 ours 96.50 [87.00, 100.00] pass;
+K 100 lambda 2:  sets paper 89.16 ours 47.27 [44.27, 51.29] FAIL;  share paper 0.97 ours 0.93 [0.84, 0.97] pass;  mode paper 100 ours 98.60 [94.00, 100.00] pass;
+K 100 lambda 3:  sets paper 95.7 ours 69.44 [67.60, 72.39] FAIL;  share paper 0.96 ours 0.94 [0.87, 0.98] pass;  mode paper 100 ours 98.80 [96.00, 100.00] pass;
+C1 {'pass': 10, 'undecidable': 2} -> pass
+C2 {'FAIL': 10, 'undecidable': 2} -> fail
+C3 K 10: lambda 1 minus 0: 0.096 +- 0.011
+C3 K 50: lambda 1 minus 0: 0.121 +- 0.015
+C3 K 100: lambda 1 minus 0: 0.136 +- 0.014
+C4 K 10: lambda 1 minus 2: -0.079 +- 0.007 ; 2 minus 3: 0.022 +- 0.007
+$PY run_claims.py table3  117.78s user 1.14s system 651% cpu 18.260 total
