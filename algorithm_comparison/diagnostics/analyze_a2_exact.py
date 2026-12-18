@@ -6,7 +6,8 @@ Sec. 50.83 (rule-based schedule): analyze_a2_exact.py --adaptive <dirs with A2S_
 Sec. 50.85 (start temperature, search starts): analyze_a2_exact.py --fw <dirs with A2S_*, A2A_*, A2F_* files>
 Sec. 50.87 (confirmatory run): analyze_a2_exact.py --confirm <dirs with A2S_*, A2A_*, A2F_* files>
 Sec. 50.88 (early stopping per temperature): analyze_a2_exact.py --early <the same dirs, with A2FB_* counts>
-Sec. 50.89 (early4 at 20 features): analyze_a2_exact.py --early20 <dirs with A2S_*, A2A_*, A2F_* files>"""
+Sec. 50.89 (early4 at 20 features): analyze_a2_exact.py --early20 <dirs with A2S_*, A2A_*, A2F_* files>
+Sec. 50.101 (listed build-up): analyze_a2_exact.py --listed <dirs with the sec. 50.98 A2F_* files and the A2L_* files>"""
 import glob, os, sys
 import numpy as np, pandas as pd
 
@@ -670,8 +671,55 @@ def confirm_new(paths):
     print("\nVERDICT", verdict)
 
 
+def listed(paths):
+    """Sec. 50.101 (rule fixed there, before any of these fits): the build-up alone with only listed sets scored (lbuild) on
+    the 120 new problems. Reference: the sec. 50.99 best (min over repair, early4w, brepw, buildw, post; A2F_* files).
+    PASS, each size: the exact KL of lbuild's chosen start within 0.02 nats of it in >= 54 of 60 fits. xbuild0 (exact
+    build-up, first component started as in lbuild) and buildw shown beside it; public sets reported, no rule."""
+    ref_arms = ("repair", "early4w", "brepw", "buildw", "post")
+    f = [x for p in paths for x in sorted(glob.glob(os.path.join(p, "A2F_*.csv")))]
+    r = _join(pd.concat([pd.read_csv(x) for x in f], ignore_index=True), ref_arms)
+    r = r[(r.seed >= 11) | (r.seed == 0)]
+    r["ref"] = r[[f"{a}_kl" for a in ref_arms]].min(axis=1)
+    key = ["dataset", "seed", "gsize", "K"]
+    l = pd.concat([pd.read_csv(x) for p in paths for x in sorted(glob.glob(os.path.join(p, "A2L_*.csv")))], ignore_index=True)
+    d = l.merge(r[key + ["ref", "buildw_kl", "buildw_sec"]], on=key, how="left", validate="1:1")
+    print(f"{len(d)} fits; without reference: {int(d.ref.isna().sum())}")
+    verdict = {}
+    for gs, g in d.groupby("gsize"):
+        rows = []
+        for a in ("lbuild", "xbuild0", "buildw"):
+            if f"{a}_kl" not in g or g[f"{a}_kl"].isna().all():
+                continue
+            gap = g[f"{a}_kl"] - g.ref
+            rows.append(dict(arm=a, n=int(g[f"{a}_kl"].notna().sum()), hits=int((gap <= 0.02).sum()),
+                             **{f"K{K}": int((gap[k.index] <= 0.02).sum()) for K, k in g.groupby("K")},
+                             mean_gap=float(gap.mean()), max_gap=float(gap.max()), sec_median=float(g[f"{a}_sec"].median())))
+        t = pd.DataFrame(rows).set_index("arm")
+        print("\n==== " + (f"{5 * gs} features, {len(g)} fits" if gs > 1 else f"public data sets, {len(g)} fits (no rule)"))
+        print(t.round(4).to_string())
+        if "lbuild_kl" in g:
+            by_exact = int(((g.lbuild_kl_bestexact - g.ref) <= 0.02).sum())
+            print(f"lbuild: hits if the start were chosen by the exact KL {by_exact}; chosen start not the exact best in "
+                  f"{int((g.lbuild_kl > g.lbuild_kl_bestexact + 1e-6).sum())} fits")
+            print(f"lbuild list: largest {int(g.lbuild_n_list_max.max())} sets (median of per-fit maxima {g.lbuild_n_list_max.median():.0f}); "
+                  f"q's mass off the list max {g.lbuild_left_max.max():.1e}; smallest component coverage {g.lbuild_cov_min.min():.4f}; "
+                  f"fits still growing at the last round {int(g.lbuild_grew.sum())}; sets scored median {g.lbuild_n_scored.median():.0f} "
+                  f"of {2 ** int(g.p.iloc[0])}; log Z - log Z^ max {g.lbuild_logZ_gap.max():.3f}")
+            for j in g.index[(g.lbuild_kl - g.ref) > 0.02]:
+                print(f"    lbuild misses {d.at[j, 'dataset']} {d.at[j, 'seed']} K {d.at[j, 'K']}: gap {d.at[j, 'lbuild_kl'] - d.at[j, 'ref']:.3f}"
+                      f" (best start {d.at[j, 'lbuild_kl_bestexact'] - d.at[j, 'ref']:.3f}); xbuild0 {d.get('xbuild0_kl', pd.Series(np.nan, d.index))[j] - d.at[j, 'ref']:.3f};"
+                      f" buildw {d.at[j, 'buildw_kl'] - d.at[j, 'ref']:.3f}; sets {d.at[j, 'lbuild_comps']}")
+            if gs > 1:
+                n = int(g.lbuild_kl.notna().sum())
+                verdict[f"lbuild {5 * gs}"] = ("PASS" if t.hits["lbuild"] >= 54 else "FAIL") if n == 60 else f"incomplete ({n})"
+    print("\nVERDICT", verdict)
+
+
 if __name__ == "__main__":
-    if "--confirm-new" in sys.argv:
+    if "--listed" in sys.argv:
+        listed([x for x in sys.argv[1:] if x != "--listed"])
+    elif "--confirm-new" in sys.argv:
         confirm_new([x for x in sys.argv[1:] if x != "--confirm-new"])
     elif "--bestw" in sys.argv:
         bestw([x for x in sys.argv[1:] if x != "--bestw"])
