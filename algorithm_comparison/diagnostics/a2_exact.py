@@ -607,7 +607,7 @@ def a2_repair(F, z, M, lp, K, A, rng, n_steps=2000, tol=1e-6, best_w=False):
     return F, z, rec
 
 
-def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=None):
+def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=None, ex=None):
     """Sec. 50.85: tempering from t 0.03 and 0.3; build-up; tempering from 0.1 then repair. Same five random vectors as
     sec. 50.81. The tempered fits before repair are sec. 50.83's 'whole' arm (repair_kl_before: a check).
     Sec. 50.87: brep = build-up then repair (no tempering; before repair it is the 'build' arm, same search draws).
@@ -616,12 +616,13 @@ def run_fw(dataset, seed, K, gsize=3, n_each=5, only=None, n_steps=2000, which=N
     Sec. 50.91: brepw, early4w = brep, early4 with every placed component started at its best weight (place()).
     Sec. 50.98: post = started from draws of the exact posterior (reference only; the draws of sec. 50.81); buildw =
     brepw before its repair step, read out and timed separately; <arm>_nsets = number of single feature sets (the most
-    probable ones) whose best weighted list has a KL no larger than the arm's."""
+    probable ones) whose best weighted list has a KL no larger than the arm's.
+    Sec. 50.103: ex = another target's enumeration (a2_factorial.py); None = the model above."""
     if dataset in PUBLIC:
         seed, gsize = 0, 1
     Xs, y, sigma, G, cols, rmax = design(dataset, seed, gsize)
     p = Xs.shape[1]; om = 5 / p
-    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om) if ex is None else ex
     M = ex["masks"].astype(float); lp = ex["logprob"]; pex = np.exp(lp)
     rng = np.random.default_rng((50081, seed, len(dataset), gsize))            # as run_starts: the random vectors first
     rand = [np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)]) for _ in range(n_each)]

@@ -350,14 +350,16 @@ def x_build(z0, M, lp, K, A, rng, n_steps=2000):
     return F, z, rec
 
 
-def run_listed(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, arms=("lbuild", "xbuild0")):
+def run_listed(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, arms=("lbuild", "xbuild0"), ex=None, target=None):
     """Both arms from the five random vectors of sec. 50.81 (as ax.run_fw); one search stream per start, the same for
-    both arms. Row: exact KL of the chosen start and of every start; for lbuild the listed record."""
+    both arms. Row: exact KL of the chosen start and of every start; for lbuild the listed record.
+    Sec. 50.103: ex, target = another target's enumeration and a function returning its fresh Target (a2_factorial.py);
+    None = the model above."""
     if dataset in ax.PUBLIC:
         seed, gsize = 0, 1
     Xs, y, sigma, G, cols, rmax = ax.design(dataset, seed, gsize)
     p = Xs.shape[1]; om = 5 / p
-    ex = em.exact_posterior(Xs, y, sigma, TAU, om)
+    ex = em.exact_posterior(Xs, y, sigma, TAU, om) if ex is None else ex
     M = ex["masks"].astype(float); lp = ex["logprob"]; pex = np.exp(lp)
     rng = np.random.default_rng((50081, seed, len(dataset), gsize))                # as run_fw: the random vectors
     rand = [np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)]) for _ in range(n_each)]
@@ -372,7 +374,7 @@ def run_listed(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, arms=("lbuild"
                topK_mass=float(np.sort(pex)[::-1][:K].sum()), logZ=ex["logZ"])
     recs = {}
     for name in arms:
-        T = Target(Xs, y, sigma, TAU, om)
+        T = Target(Xs, y, sigma, TAU, om) if target is None else target()
         t0 = time.perf_counter(); res = []
         for i in range(n_each):
             t1 = time.perf_counter()

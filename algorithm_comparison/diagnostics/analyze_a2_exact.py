@@ -7,7 +7,8 @@ Sec. 50.85 (start temperature, search starts): analyze_a2_exact.py --fw <dirs wi
 Sec. 50.87 (confirmatory run): analyze_a2_exact.py --confirm <dirs with A2S_*, A2A_*, A2F_* files>
 Sec. 50.88 (early stopping per temperature): analyze_a2_exact.py --early <the same dirs, with A2FB_* counts>
 Sec. 50.89 (early4 at 20 features): analyze_a2_exact.py --early20 <dirs with A2S_*, A2A_*, A2F_* files>
-Sec. 50.101 (listed build-up): analyze_a2_exact.py --listed <dirs with the sec. 50.98 A2F_* files and the A2L_* files>"""
+Sec. 50.101 (listed build-up): analyze_a2_exact.py --listed <dirs with the sec. 50.98 A2F_* files and the A2L_* files>
+Sec. 50.103 (Mai et al.'s choices, 2x2x2): analyze_a2_exact.py --factorial <dirs with A2X_*, the A2F_* and A2L_* files>"""
 import glob, os, sys
 import numpy as np, pandas as pd
 
@@ -716,8 +717,100 @@ def listed(paths):
     print("\nVERDICT", verdict)
 
 
+def factorial(paths):
+    """Sec. 50.103 (rules fixed there, before any of these fits). Combinations noise-slab-rate (given/int, one/noise,
+    fixed/int); given-one-fixed = sec. 50.102 rerun (its reference: the sec. 50.99 arms, A2F_* files).
+    Rule 1, each combination and size: lbuild within 0.02 nats of the best known fit (min over lbuild, brepw, buildw,
+    post under that combination's target) in >= 54 of 60. Rule 2: mean planted effects in the union of lbuild's live
+    components at most 0.1 below the current combination's, mean union size at most 1 above. Reported, no rule: the
+    2x2x2 effects (paired by problem, problems with all 8 combinations), the exact posterior's planted inclusion and
+    expected size, the posterior noise level; public sets without rule. Decision (proposed): int-noise-int is the default
+    if it passes both rules at both sizes; an integrated-noise combination finding > 0.1 more planted effects is
+    reported for the user."""
+    key = ["dataset", "seed", "gsize", "K"]
+    X = pd.concat([pd.read_csv(x) for p in paths for x in sorted(glob.glob(os.path.join(p, "A2X_*.csv")))], ignore_index=True)
+    assert not X.duplicated(key + ["combo"]).any(), "duplicate fits"
+    ref_arms = ("repair", "early4w", "brepw", "buildw", "post")
+    f = [x for p in paths for x in sorted(glob.glob(os.path.join(p, "A2F_*.csv")))]
+    r = _join(pd.concat([pd.read_csv(x) for x in f], ignore_index=True), ref_arms)
+    r = r[(r.seed >= 11) | (r.seed == 0)]
+    r["ref99"] = r[[f"{a}_kl" for a in ref_arms]].min(axis=1)
+    X = X.merge(r[key + ["ref99"]], on=key, how="left", validate="m:1")
+    own = X[[c for c in ("lbuild_kl", "brepw_kl", "buildw_kl", "post_kl") if c in X]].min(axis=1)
+    base = X.combo == "given-one-fixed"
+    X["ref"] = np.where(base, np.minimum(X.ref99, X.lbuild_kl), own)
+    X["gap"] = X.lbuild_kl - X.ref; X["hit"] = (X.gap <= 0.02).astype(float)
+    X["noise_ratio"] = X.noise_sd_post / X.sigma_true
+    print(f"{len(X)} fits; sets reaching a grid edge {int(X.grid_edge.sum())}; base fits without sec. 50.99 reference "
+          f"{int((base & X.ref99.isna()).sum())}")
+    L = pd.concat([pd.read_csv(x) for p in paths for x in sorted(glob.glob(os.path.join(p, "A2L_*.csv")))], ignore_index=True)
+    b = X[base].merge(L[key + ["lbuild_kl", "lbuild_comps"]], on=key, suffixes=("", "_102"), how="left", validate="1:1")
+    sets = lambda c: sorted(x.split(":")[1] for x in str(c).split(";") if x)
+    b = b[b.lbuild_kl_102.notna()]
+    dk = (b.lbuild_kl - b.lbuild_kl_102).abs()
+    print(f"rerun of sec. 50.102: {len(b)} fits matched, max |KL diff| {dk.max():.1e}, live sets differ in "
+          f"{int(sum(sets(u) != sets(v) for u, v in zip(b.lbuild_comps, b.lbuild_comps_102)))}")
+    combos = [f"{a}-{c}-{d}" for a in ("given", "int") for c in ("one", "noise") for d in ("fixed", "int")]
+    verdict = {}
+    for gs, g in X.groupby("gsize"):
+        size = f"{5 * gs} features" if gs > 1 else "public data sets (no rule)"
+        bg = g[g.combo == "given-one-fixed"]
+        rows = []
+        for c in combos:
+            h = g[g.combo == c]
+            if not len(h):
+                continue
+            row = dict(combo=c, n=len(h), hits=int(h.hit.sum()), **{f"K{K}": int(k.hit.sum()) for K, k in h.groupby("K")},
+                       mean_gap=h.gap.mean(), max_gap=h.gap.max(), union=h.lbuild_union.mean(),
+                       exact_pip=h.pip_planted.mean(), exact_size=h.exact_size.mean(), noise_ratio=h.noise_ratio.mean(),
+                       sec_median=h.sec.median())
+            if gs > 1:
+                row["found"] = h.lbuild_found.mean()
+                d_found = h.lbuild_found.mean() - bg.lbuild_found.mean(); d_union = h.lbuild_union.mean() - bg.lbuild_union.mean()
+                r1 = ("PASS" if row["hits"] >= 54 else "FAIL") if len(h) == 60 else f"incomplete ({len(h)})"
+                r2 = ("PASS" if d_found >= -0.1 and d_union <= 1 else "FAIL") if len(h) == 60 and len(bg) == 60 else "incomplete"
+                row.update(d_found=d_found, d_union=d_union, rule1=r1, rule2=r2)
+                verdict[f"{c} {5 * gs}"] = f"rule 1 {r1}, rule 2 {r2}"
+            rows.append(row)
+        t = pd.DataFrame(rows).set_index("combo")
+        print(f"\n==== {size}, {g[['dataset', 'seed', 'K']].drop_duplicates().shape[0]} problems")
+        print(t.round(3).to_string())
+        for j in g.index[(g.gap > 0.02) & (g.gsize > 1)]:
+            print(f"    miss {g.at[j, 'combo']} {g.at[j, 'dataset']} {g.at[j, 'seed']} K {g.at[j, 'K']}: gap {g.at[j, 'gap']:.3f} "
+                  f"(best start {g.at[j, 'lbuild_kl_bestexact'] - g.at[j, 'ref']:.3f}); sets {g.at[j, 'lbuild_comps']}")
+        if gs == 1:
+            continue
+        vals = ["lbuild_found", "lbuild_union", "hit", "gap", "pip_planted", "exact_size"]
+        W = g.set_index(["dataset", "seed", "K", "combo"])[vals].unstack("combo")
+        full = W.reindex(columns=pd.MultiIndex.from_product([vals, combos])).dropna()
+        if not len(full):
+            print("no problem with all 8 combinations yet"); continue
+        print(f"effects (+1 = Mai et al.'s level: noise integrated, slab = noise, rate integrated), {len(full)} problems "
+              f"with all 8 combinations; mean (standard error)")
+        sign = {c: dict(zip("ABC", [1 if c.split("-")[0] == "int" else -1, 1 if c.split("-")[1] == "noise" else -1,
+                                    1 if c.split("-")[2] == "int" else -1])) for c in combos}
+        eff = {}
+        for e in ("A", "B", "C", "AB", "AC", "BC", "ABC"):
+            for m in vals:
+                v = sum(full[(m, c)] * np.prod([sign[c][x] for x in e]) for c in combos) / 4
+                eff.setdefault(e, {})[m] = f"{v.mean():+.3f} ({v.std(ddof=1) / np.sqrt(len(v)):.3f})"
+        print(pd.DataFrame(eff).T.rename(index=dict(A="noise", B="slab", C="rate", AB="noise x slab", AC="noise x rate",
+                                                    BC="slab x rate", ABC="three-way")).to_string())
+    print("\nVERDICT", verdict)
+    mai = [verdict.get(f"int-noise-int {n}", "") for n in (15, 20)]
+    print("Decision rule (proposed in sec. 50.103):", "int-noise-int passes both rules at both sizes"
+          if all(v == "rule 1 PASS, rule 2 PASS" for v in mai) else f"int-noise-int does not pass everywhere: {mai}")
+    for gs, g in X[X.gsize > 1].groupby("gsize"):
+        m = g.groupby("combo").lbuild_found.mean()
+        better = [c for c in m.index if c.startswith("int") and c != "int-noise-int" and m[c] > m.get("int-noise-int", np.inf) + 0.1]
+        if better:
+            print(f"  {5 * gs} features: integrated-noise combinations finding > 0.1 more planted effects than int-noise-int: {better}")
+
+
 if __name__ == "__main__":
-    if "--listed" in sys.argv:
+    if "--factorial" in sys.argv:
+        factorial([x for x in sys.argv[1:] if x != "--factorial"])
+    elif "--listed" in sys.argv:
         listed([x for x in sys.argv[1:] if x != "--listed"])
     elif "--confirm-new" in sys.argv:
         confirm_new([x for x in sys.argv[1:] if x != "--confirm-new"])
