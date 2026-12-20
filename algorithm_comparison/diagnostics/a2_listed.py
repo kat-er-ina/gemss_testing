@@ -307,14 +307,17 @@ def l_build(z0, K, T, A, rng, n_steps=2000, target=TARGET, cap=CAP):
     sc = mh_search_f(T.score, p, (th0[0] > 0).astype(int), A, rng, n_steps)
     g, _ = max(sc.values(), key=lambda x: x[1])
     lz = T.logZ()
-    def kl_of(c):
+    def kl_of(c, force=False):
         m, _, complete = list_component(logit_start(g, c), target, cap)
-        if not complete:
+        if not complete and not force:
             return None
         lp = np.array([T.score(r) for r in m]) - lz
         lq = lq_trunc(np.concatenate([logit_start(g, c), [0.0]]), m.astype(float), 1)
         return float(np.exp(lq) @ (lq - lp))
-    c, Fs = first_start(g, kl_of)
+    fs = first_start(g, kl_of)
+    if fs is None:                       # sec. 50.108: no sharpness listable within the cap (p in the hundreds): the
+        fs = (SHARP[-1], kl_of(SHARP[-1], force=True))     # sharpest on its incomplete list, as place_L's fallback
+    c, Fs = fs
     F, z, info = fit_L(np.concatenate([logit_start(g, c), [0.0]]), 1, T, target, cap)
     rec = [dict(F=F, F_start=Fs, sharp=c, set="-".join(map(str, np.flatnonzero(g))), scored_first=len(sc), **info)]
     for k in range(1, K):

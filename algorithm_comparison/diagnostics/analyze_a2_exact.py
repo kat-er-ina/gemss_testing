@@ -8,7 +8,8 @@ Sec. 50.87 (confirmatory run): analyze_a2_exact.py --confirm <dirs with A2S_*, A
 Sec. 50.88 (early stopping per temperature): analyze_a2_exact.py --early <the same dirs, with A2FB_* counts>
 Sec. 50.89 (early4 at 20 features): analyze_a2_exact.py --early20 <dirs with A2S_*, A2A_*, A2F_* files>
 Sec. 50.101 (listed build-up): analyze_a2_exact.py --listed <dirs with the sec. 50.98 A2F_* files and the A2L_* files>
-Sec. 50.103 (Mai et al.'s choices, 2x2x2): analyze_a2_exact.py --factorial <dirs with A2X_*, the A2F_* and A2L_* files>"""
+Sec. 50.103 (Mai et al.'s choices, 2x2x2): analyze_a2_exact.py --factorial <dirs with A2X_*, the A2F_* and A2L_* files>
+Sec. 50.107 (prior expected size m, fresh seeds 21-30): analyze_a2_exact.py --sizeprior <dir with A2M_* files>"""
 import glob, os, sys
 import numpy as np, pandas as pd
 
@@ -807,8 +808,53 @@ def factorial(paths):
             print(f"  {5 * gs} features: integrated-noise combinations finding > 0.1 more planted effects than int-noise-int: {better}")
 
 
+def sizeprior(paths):
+    """Sec. 50.107 (rules fixed there, before any of these fits). Arms int-{noise,one}-int-m{2,5,10} on seeds 21-30.
+    Rule 1, each arm and size: lbuild within 0.02 nats of the best known fit (min over lbuild, buildw, brepw, post under
+    that arm's target) in >= 54 of 60. Rule 2, each slab and size: at m 2 and at m 10, mean planted effects found
+    within 0.25 of m 5 and mean union at most 1 larger (same problems). The m 5 tied arm passing rule 1 at both sizes
+    confirms the sec. 50.104 default on fresh problems. Reported: exact expected size, planted inclusion, noise / truth."""
+    X = pd.concat([pd.read_csv(x) for p in paths for x in sorted(glob.glob(os.path.join(p, "A2M_*.csv")))], ignore_index=True)
+    key = ["dataset", "seed", "gsize", "K"]
+    assert not X.duplicated(key + ["combo"]).any(), "duplicate fits"
+    X["ref"] = X[["lbuild_kl", "buildw_kl", "brepw_kl", "post_kl"]].min(axis=1)
+    X["gap"] = X.lbuild_kl - X.ref; X["hit"] = (X.gap <= 0.02).astype(float)
+    X["noise_ratio"] = X.noise_sd_post / X.sigma_true
+    X["slab_"] = X.combo.str.split("-").str[1]; X["m_"] = X.combo.str.extract(r"-m([0-9.]+)$")[0].astype(float)
+    print(f"{len(X)} fits, seeds {sorted(X.seed.unique())}; sets reaching a grid edge {int(X.grid_edge.sum())}")
+    verdict = {}
+    for gs, g in X.groupby("gsize"):
+        rows = []
+        for (sl, m), h in g.groupby(["slab_", "m_"]):
+            r1 = ("PASS" if h.hit.sum() >= 54 else "FAIL") if len(h) == 60 else f"incomplete ({len(h)})"
+            verdict[f"rule 1 {sl} m{m:g} {5 * gs}"] = r1
+            rows.append(dict(slab=sl, m=m, n=len(h), hits=int(h.hit.sum()), **{f"K{K}": int(k.hit.sum()) for K, k in h.groupby("K")},
+                             mean_gap=h.gap.mean(), max_gap=h.gap.max(), found=h.lbuild_found.mean(), union=h.lbuild_union.mean(),
+                             exact_size=h.exact_size.mean(), exact_pip=h.pip_planted.mean(), noise_ratio=h.noise_ratio.mean(),
+                             sec_median=h.sec.median(), rule1=r1))
+        print(f"\n==== {5 * gs} features"); print(pd.DataFrame(rows).set_index(["slab", "m"]).round(3).to_string())
+        for sl, h in g.groupby("slab_"):
+            W = h.set_index(key + ["m_"])[["lbuild_found", "lbuild_union"]].unstack("m_").dropna()
+            for m in (2.0, 10.0):
+                if len(W) < 60 or (("lbuild_found", m) not in W):
+                    verdict[f"rule 2 {sl} m{m:g} {5 * gs}"] = f"incomplete ({len(W)})"; continue
+                df = W[("lbuild_found", m)] - W[("lbuild_found", 5.0)]; du = W[("lbuild_union", m)] - W[("lbuild_union", 5.0)]
+                ok = abs(df.mean()) <= 0.25 and du.mean() <= 1
+                verdict[f"rule 2 {sl} m{m:g} {5 * gs}"] = "PASS" if ok else "FAIL"
+                print(f"  {sl}, m {m:g} vs 5: found {df.mean():+.3f} (s.e. {df.std(ddof=1) / np.sqrt(len(df)):.3f}), union "
+                      f"{du.mean():+.3f} (s.e. {du.std(ddof=1) / np.sqrt(len(du)):.3f}) -> {verdict[f'rule 2 {sl} m{m:g} {5 * gs}']}")
+        for j in g.index[g.gap > 0.02]:
+            print(f"    miss {g.at[j, 'combo']} {g.at[j, 'dataset']} {g.at[j, 'seed']} K {g.at[j, 'K']}: gap {g.at[j, 'gap']:.3f} "
+                  f"(best start {g.at[j, 'lbuild_kl_bestexact'] - g.at[j, 'ref']:.3f}); sets {g.at[j, 'lbuild_comps']}")
+    print("\nVERDICT", verdict)
+    d = [verdict.get(f"rule 1 noise m5 {n}") for n in (15, 20)]
+    print("sec. 50.104 default on fresh problems (int-noise-int, m 5, rule 1 at both sizes):", d)
+
+
 if __name__ == "__main__":
-    if "--factorial" in sys.argv:
+    if "--sizeprior" in sys.argv:
+        sizeprior([x for x in sys.argv[1:] if x != "--sizeprior"])
+    elif "--factorial" in sys.argv:
         factorial([x for x in sys.argv[1:] if x != "--factorial"])
     elif "--listed" in sys.argv:
         listed([x for x in sys.argv[1:] if x != "--listed"])

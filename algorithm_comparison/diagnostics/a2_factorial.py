@@ -21,6 +21,8 @@ Also per set: E[sigma^2 | set, y] (given: sigma^2; Mai: R / (nu - 2); int, one: 
 reports the posterior mean of the noise variance.
 The current combination (given, one, fixed) is run through the unchanged code paths (em.exact_posterior, a2_listed.Target)
 so that it reproduces sec. 50.102; its exact reference is that of sec. 50.99 (not rerun).
+Sec. 50.107 adds the prior expected size m as a fourth element of a combination (default 5, the truth): fixed rate
+        m / p, integrated rate Beta(a, 1) with a = m / (p - m). Names: int-noise-int-m2 etc.; a 3-part name means m = 5.
 Usage   a2_factorial.py --check
         a2_factorial.py --dataset diabetes --seeds 11 --K 3 --group-size 4 --noise int --out x.csv
         a2_factorial.py ... --combos int-one-fixed given-noise-int [--resume]
@@ -42,23 +44,29 @@ T_LO, T_HI = -12.0, 3.0                                     # grid in t = log si
 
 
 def name(c):
-    return "-".join(c)
+    return "-".join(c[:3]) + (f"-m{c[3]:g}" if len(c) > 3 else "")
 
 
-def log_prior(s, p, rate):
+def parse(s):
+    """'int-noise-int' -> 3-tuple (m = 5); 'int-noise-int-m2' -> (int, noise, int, 2.0)."""
+    q = s.split("-")
+    return tuple(q[:3]) + ((float(q[3][1:]),) if len(q) > 3 else ())
+
+
+def log_prior(s, p, rate, m=5):
     s = np.asarray(s, float)
     if rate == "fixed":
-        om = 5 / p
+        om = m / p
         return s * np.log(om) + (p - s) * np.log1p(-om)
-    a = 5 / (p - 5)
+    a = m / (p - m)
     return betaln(a + s, 1 + p - s) - betaln(a, 1)
 
 
 class Model:
     """One combination: lik(idx) = (log p(y | set) up to a shared constant, E[sigma^2 | set, y]); prior(s)."""
-    def __init__(self, Xs, y, sigma, noise, slab, rate):
+    def __init__(self, Xs, y, sigma, noise, slab, rate, m=5):
         X = np.asarray(Xs, float); y = np.asarray(y, float)
-        self.n, self.p = X.shape
+        self.n, self.p = X.shape; self.m = m
         self.noise, self.slab, self.rate, self.sigma = noise, slab, rate, float(sigma)
         self.G = X.T @ X; self.h = X.T @ y; self.yy = float(y @ y); self.nu = self.n - 1
         dt = min(0.025, 0.25 * np.sqrt(2 / self.nu))
@@ -66,7 +74,7 @@ class Model:
         self.edge = 0                                       # sets whose integrand is not negligible at a grid edge
 
     def prior(self, s):
-        return log_prior(s, self.p, self.rate)
+        return log_prior(s, self.p, self.rate, self.m)
 
     def lik(self, idx):
         s = len(idx)
@@ -115,8 +123,8 @@ def enumerate_lik(model):
     return masks, ll, v
 
 
-def exact(masks, ll, v, p, rate):
-    lm = ll + log_prior(masks.sum(1), p, rate)
+def exact(masks, ll, v, p, rate, m=5):
+    lm = ll + log_prior(masks.sum(1), p, rate, m)
     logZ = float(logsumexp(lm)); lp = lm - logZ; pr = np.exp(lp)
     return dict(logZ=logZ, logprob=lp, masks=masks, pip=pr @ masks, noise_var=float(pr @ v))
 
@@ -155,19 +163,19 @@ def run_factorial(dataset, seed, K, gsize, combos, n_each=5):
     p = Xs.shape[1]; planted = [] if pub else [g[0] for g in G]
     liks, rows, recs = {}, [], {}
     for c in combos:
-        noise, slab, rate = c
+        noise, slab, rate = c[:3]; msz = c[3] if len(c) > 3 else 5
         t0 = time.perf_counter()
         if c == BASE:
             ex = em.exact_posterior(Xs, y, sigma, TAU, 5 / p); ex["noise_var"] = sigma ** 2; target = None; edge = 0
         else:
-            m = Model(Xs, y, sigma, noise, slab, rate)
+            m = Model(Xs, y, sigma, noise, slab, rate, msz)
             if (noise, slab) not in liks:
                 liks[(noise, slab)] = (*enumerate_lik(m), m.edge)
             masks, ll, v, edge = liks[(noise, slab)]
-            ex = exact(masks, ll, v, p, rate)
+            ex = exact(masks, ll, v, p, rate, msz)
             target = (lambda m=m: FTarget(m))
         pex = np.exp(ex["logprob"]); top = int(np.argmax(pex))
-        row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, combo=name(c), noise=noise, slab=slab, rate=rate,
+        row = dict(dataset=dataset, seed=seed, K=K, p=p, gsize=gsize, combo=name(c), noise=noise, slab=slab, rate=rate, m_prior=msz,
                    n=len(y), sigma_true=float(sigma), noise_sd_post=float(np.sqrt(ex["noise_var"])), grid_edge=edge,
                    planted="-".join(map(str, planted)),
                    pip_planted=float(np.mean(ex["pip"][planted])) if planted else np.nan,
@@ -283,9 +291,41 @@ def checks():
     print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
 
 
+def checks_m():
+    """Sec. 50.107. M1 the rate priors sum to 1 with expected size m (m 2, 5, 10; 15 and 20 features; fixed and
+    integrated). M2 a 4-part combination with m = 5 gives the 3-part combination's exact posterior to the last bit, and
+    run_factorial reproduces its sec. 50.103 row for diabetes seed 11, K 2, 15 features (int-noise-int): KL of every start
+    and live sets identical. M3 the enumeration is shared between m values (one enumeration per noise and slab)."""
+    from scipy.special import comb
+    worst = 0.0
+    for q in (15, 20):
+        s = np.arange(q + 1); cnt = comb(q, s)
+        for rate in ("fixed", "int"):
+            for mm in (2, 5, 10):
+                pr = cnt * np.exp(log_prior(s, q, rate, mm))
+                worst = max(worst, abs(pr.sum() - 1), abs(pr @ s - mm))
+    print(f"M1 rate priors sum 1, expected size m: worst {worst:.1e} -> {'pass' if worst < 1e-10 else 'FAIL'}")
+    Xs, y, sigma, G, cols, rmax = ax.design("diabetes", 11, 3); p = Xs.shape[1]
+    md = Model(Xs, y, sigma, "int", "noise", "int"); mk, ll, v = enumerate_lik(md)
+    e3 = exact(mk, ll, v, p, "int"); e4 = exact(mk, ll, v, p, "int", 5.0)
+    d = float(np.max(np.abs(e3["logprob"] - e4["logprob"])))
+    ref = os.path.expanduser("~/Github/Kat-er-ina/gemss_testing/algorithm_comparison/results/amvi/a2_factorial/A2X_g3_K2_diabetes_int.csv")
+    old = next(r for r in csv.DictReader(open(ref)) if int(r["seed"]) == 11 and r["combo"] == "int-noise-int")
+    t0 = time.perf_counter()
+    rows, _ = run_factorial("diabetes", 11, 2, 3, [("int", "noise", "int", 5.0), ("int", "noise", "int", 2.0)])
+    new = rows[0]
+    same = (old["lbuild_kl_starts"] == new["lbuild_kl_starts"] and sets_of(old["lbuild_comps"]) == sets_of(new["lbuild_comps"])
+            and abs(float(old["brepw_kl"]) - new["brepw_kl"]) < 1e-6)
+    print(f"M2 m = 5 as 4-part: exact posterior max |diff| {d:.1e}; sec. 50.103 row reproduced {same} "
+          f"-> {'pass' if d == 0 and same else 'FAIL'}")
+    print(f"M3 m 2 on the same enumeration: expected size {rows[1]['exact_size']:.2f} (m 5: {new['exact_size']:.2f}); "
+          f"two combinations in {time.perf_counter() - t0:.0f} s")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--check-m", action="store_true", help="sec. 50.107 checks M1-M3")
     ap.add_argument("--dataset", choices=["diabetes", "preterm", *ax.PUBLIC])
     ap.add_argument("--seeds", type=int, nargs="+", default=list(range(11, 21)))
     ap.add_argument("--K", type=int, default=3)
@@ -297,8 +337,10 @@ def main():
     a = ap.parse_args()
     if a.check:
         checks(); return
-    combos = [tuple(c.split("-")) for c in a.combos] if a.combos else [c for c in COMBOS if c[0] == a.noise]
-    assert all(c in COMBOS for c in combos), combos
+    if a.check_m:
+        checks_m(); return
+    combos = [parse(c) for c in a.combos] if a.combos else [c for c in COMBOS if c[0] == a.noise]
+    assert all(c[:3] in COMBOS for c in combos), combos
     rows_, trajs = [], {}
     if a.resume and os.path.exists(a.out):                  # a job that hit its time limit: keep what it finished
         rows_ = list(csv.DictReader(open(a.out)))
