@@ -42,9 +42,12 @@ K_DEF, TAU = 12, 1.0
 
 # ------------------------------------------------------------------------------------------------ designs
 PUBLIC = ("uscrime", "college", "hitters")                               # sec. 50.98: real responses (public_sets.py)
+EXTERNAL = {}                       # sec. 50.105: (dataset, seed) -> design tuple registered by a2_li.py (Li et al.'s problems)
 
 
 def design(dataset, seed, gsize=3):
+    if (dataset, seed) in EXTERNAL:
+        return EXTERNAL[(dataset, seed)]
     if dataset in PUBLIC:                                                # no planted groups: every feature its own group
         import public_sets
         Xs, y, sigma, _ = public_sets.load(dataset)
