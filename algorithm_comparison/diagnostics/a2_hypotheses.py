@@ -30,6 +30,7 @@ import a2_listed as al                                      # noqa: E402
 import a2_disjoint as dj                                    # noqa: E402  (prep, a2_ref, JOBS, RES)
 
 MAJOR, MINOR, TOL, HOLD = 0.05, 0.01, 0.02, 0.2
+KEEP, BIG = 1e-4, 0.10                                     # sec. 50.116: hypotheses kept; a missed one this large fails
 
 
 # ------------------------------------------------------------------------------------------------ exact hypotheses
@@ -190,7 +191,9 @@ def run_one(job):
                    hyp_comps=";".join(f"{fmt(m, p)}:{c}" for m, c in ph.items()),
                    hyp_nocomp=sum(c == 0 for c in ph.values()), hyp_multi=sum(c >= 2 for c in ph.values()),
                    nU0=P["nU0"], nU=P["nU"], touched=P["touched"], U_exmass=P["exmass"],
-                   a2_kl=float(ref["lbuild_kl"]), a2_comps=ref["lbuild_comps"])
+                   a2_kl=float(ref["lbuild_kl"]), a2_comps=ref["lbuild_comps"],
+                   ex_all=";".join(f"{v:.5f}:{fmt(m, p)}" for m, v in sorted(ex_h.items(), key=lambda x: -x[1]) if v >= KEEP),
+                   ro_all=";".join(f"{v:.5f}:{fmt(m, p)}" for m, v in sorted(P["ro"].items(), key=lambda x: -x[1]) if v >= KEEP))
         out.append(row)
         print(f"{dataset} {seed} p {p} K {K}: exact major {nmaj} | err {row['err']:.3f} ({'ok' if row['ok'] else 'FAIL'}), "
               f"missed {row['n_missed']} ({row['missed_mass']:.3f}) | starts ok {row['ok_starts']}/5 | agree hyp "
@@ -248,6 +251,64 @@ def analyze(path):
     print("VERDICT", verdict)
 
 
+# ------------------------------------------------------------------------------------------------ K rule (sec. 50.116)
+def parse_all(s):
+    return {x.split(":")[1]: float(x.split(":")[0]) for x in str(s).split(";") if x}
+
+
+def change(a, b):
+    """Largest change of a hypothesis's probability between two readouts (a missing one counts as 0)."""
+    return max((abs(a.get(h, 0.0) - b.get(h, 0.0)) for h in set(a) | set(b)), default=0.0)
+
+
+def krule(path):
+    """Stop at the smallest K in {2, 3} whose readout changes no hypothesis by more than TOL at K + 1; else undecided.
+    PASS (on the 40 planted problems) if at least 90 % of the stops are within TOL of exact (sec. 50.114's error) and no
+    stop misses an exact hypothesis of BIG or more."""
+    rows = list(csv.DictReader(open(path)))
+    probs = {}
+    for r in rows:
+        probs.setdefault((r["family"], r["dataset"], int(r["seed"]), int(r["p"])), {})[int(r["K"])] = r
+    out = []
+    for (fam, ds, seed, p), R in sorted(probs.items()):
+        ro = {K: parse_all(R[K]["ro_all"]) for K in R}; ex = parse_all(R[2]["ex_all"])
+        d23, d34 = change(ro[2], ro[3]), change(ro[3], ro[4])
+        k = 2 if d23 <= TOL else 3 if d34 <= TOL else None
+        q = dict(fam=fam, ds=ds, seed=seed, p=p, n_major=int(R[2]["ex_n_major"]), d23=d23, d34=d34, k=k,
+                 silent2=int(R[2]["n_missed"]) > 0 and len([x for x in R[2]["ro_major"].split(";") if x]) <= 2)
+        if k:
+            q["err"] = float(R[k]["err"]); q["ok"] = q["err"] <= TOL
+            q["missed_big"] = [h for h, v in ex.items() if v >= BIG and h not in ro[k]]
+            q["ex"] = R[k]["ex_major"]; q["ro"] = R[k]["ro_major"]
+        out.append(q)
+    verdict = None
+    for name, sel in (("planted15", lambda q: q["fam"] == "planted15"), ("planted20", lambda q: q["fam"] == "planted20"),
+                      ("planted (rule)", lambda q: q["fam"] != "public"), ("public", lambda q: q["fam"] == "public")):
+        S = [q for q in out if sel(q)]; st = [q for q in S if q["k"]]
+        acc = sum(q["ok"] for q in st); big = [q for q in st if q["missed_big"]]
+        print(f"==== {name}: {len(S)} problems; stop at K 2: {sum(q['k'] == 2 for q in S)}, K 3: {sum(q['k'] == 3 for q in S)}, "
+              f"undecided: {sum(q['k'] is None for q in S)}; stops within {TOL} of exact: {acc} of {len(st)}; stops missing a "
+              f"hypothesis >= {BIG}: {len(big)}")
+        tab = {}
+        for q in S:
+            tab.setdefault(q["n_major"], []).append("u" if q["k"] is None else str(q["k"]) + ("" if q["ok"] else "!"))
+        print("  chosen K by number of major exact hypotheses (u = undecided, ! = stop not within tolerance): " +
+              "; ".join(f"{n}: {' '.join(sorted(v))}" for n, v in sorted(tab.items())))
+        if name == "planted (rule)":
+            verdict = "PASS" if st and acc >= 0.9 * len(st) and not big else "FAIL"
+    print("  silent misses at K 2 (missed a hypothesis, reported <= 2): " +
+          "; ".join(f"{q['ds']} {q['seed']} p{q['p']} -> {'not caught (stopped at 2)' if q['k'] == 2 else 'caught'}"
+                    for q in out if q["silent2"]))
+    for q in out:
+        if q["k"] and (not q["ok"] or q["missed_big"]):
+            print(f"  false stop {q['ds']} {q['seed']} p{q['p']} at K {q['k']} (change K2-3 {q['d23']:.3f}, K3-4 {q['d34']:.3f}): "
+                  f"err {q['err']:.3f}, missed >= {BIG}: {q['missed_big']} | exact {q['ex']} | readout {q['ro']}")
+    for q in out:
+        if q["k"] is None:
+            print(f"  undecided {q['ds']} {q['seed']} p{q['p']} ({q['n_major']} major): change K2-3 {q['d23']:.3f}, K3-4 {q['d34']:.3f}")
+    print("VERDICT", verdict)
+
+
 # ------------------------------------------------------------------------------------------------ checks
 def checks():
     ok = {}
@@ -281,7 +342,10 @@ def main():
     ap.add_argument("--only", nargs="+")
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--analyze")
+    ap.add_argument("--krule", help="sec. 50.116: the K rule on a CSV with the full readouts")
     a = ap.parse_args()
+    if a.krule:
+        krule(a.krule); return
     if a.check:
         checks(); return
     if a.analyze:
