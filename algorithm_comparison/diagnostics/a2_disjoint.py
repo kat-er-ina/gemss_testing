@@ -120,7 +120,7 @@ def start_logits(S, g, T):
 
 
 # ------------------------------------------------------------------------------------------------ build-up
-def d_build(z0, K, T, A, rng, n_steps=2000, start_size=None):
+def d_build(z0, K, T, A, rng, n_steps=2000, start_size=None, max_cand=MAX_CAND):
     p = T.p; th0 = z0[:K * p].reshape(K, p)
     sc = al.mh_search_f(T.score, p, al.start_set(th0[0], start_size), A, rng, n_steps)
     g, _ = max(sc.values(), key=lambda x: x[1])
@@ -138,9 +138,9 @@ def d_build(z0, K, T, A, rng, n_steps=2000, start_size=None):
         i = find(leaves, g); l = leaves[i]; md = mode(l, p)
         free = list(l["free"]); thl = dict(zip(free, l["th"]))
         cand = [j for j in free if g[j] != md[j]]
-        if not cand:                                                     # g is the leaf's own mode: its least decided features
+        if not cand or max_cand is None:                                 # g is the leaf's own mode, or every free feature asked
             cand = free
-        cand = sorted(cand, key=lambda j: abs(thl[j]))[:MAX_CAND]
+        cand = sorted(cand, key=lambda j: abs(thl[j]))[:max_cand]
         best = None
         for j in cand:
             fa = dict(l["fix"]); fa[j] = int(g[j]); fb = dict(l["fix"]); fb[j] = 1 - int(g[j])
@@ -197,14 +197,21 @@ def readout(leaves, p, ex=None):
 
 
 # ------------------------------------------------------------------------------------------------ runs
-def run_disjoint(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, start_size=5):
-    """The disjoint build-up from the five random vectors of sec. 50.81 (as a2_listed.run_listed), Mai et al.'s model;
-    exact KL of every start, the start chosen by the listed KL."""
+def prep(dataset, seed, gsize):
+    """Design, Mai et al.'s model and its enumeration of one problem."""
     pub = dataset in ax.PUBLIC
     Xs, y, sigma, G, cols, rmax = ax.design(dataset, 0 if pub else seed, 1 if pub else gsize)
     p = Xs.shape[1]; planted = [] if pub else [g[0] for g in G]
     model = af.Model(Xs, y, sigma, *COMBO, 5)
     masks, ll, v = af.enumerate_lik(model); ex = af.exact(masks, ll, v, p, COMBO[2], 5)
+    return dict(Xs=Xs, G=G, p=p, planted=planted, model=model, ex=ex)
+
+
+def run_disjoint(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, start_size=5, prob=None, max_cand=MAX_CAND):
+    """The disjoint build-up from the five random vectors of sec. 50.81 (as a2_listed.run_listed), Mai et al.'s model;
+    exact KL of every start, the start chosen by the listed KL. prob: prep()'s output, to enumerate a problem once."""
+    prob = prob or prep(dataset, seed, gsize)
+    Xs, G, p, planted, model, ex = (prob[k] for k in ("Xs", "G", "p", "planted", "model", "ex"))
     M = ex["masks"].astype(float); lp = ex["logprob"]
     rng = np.random.default_rng((50081, seed, len(dataset), gsize))
     rand = [np.concatenate([rng.normal(0, 2, K * p), np.zeros(K)]) for _ in range(n_each)]
@@ -214,7 +221,7 @@ def run_disjoint(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, start_size=5
     res = []; t0 = time.perf_counter()
     for i in range(n_each):
         t1 = time.perf_counter()
-        leaves, rec = d_build(rand[i], K, T, A, srng(i), n_steps, start_size)
+        leaves, rec = d_build(rand[i], K, T, A, srng(i), n_steps, start_size, max_cand)
         lq = exact_lq(leaves, M)
         res.append(dict(start=i, leaves=leaves, rec=rec, kl=float(np.exp(lq) @ (lq - lp)), sec=round(time.perf_counter() - t1, 2)))
     lz = T.logZ()
@@ -237,6 +244,125 @@ def run_disjoint(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, start_size=5
     trace = [dict(start=r["start"], kl=r["kl"], F_listed=r["F_listed"], sec=r["sec"], steps=r["rec"], read=r["read"])
              for r in res]
     return row, trace
+
+
+# ------------------------------------------------------------------------------------------------ comparison (sec. 50.112)
+RES = os.environ.get("AMVI_RESULTS", os.path.join(os.path.dirname(HERE), "results", "amvi"))   # stored A2 fits
+LIVE = 0.01
+JOBS = [(d, s, g) for g in (4, 3) for d in ("diabetes", "preterm") for s in range(11, 21)]
+JOBS = JOBS[:20] + [("hitters", 0, 1), ("college", 0, 1)] + JOBS[20:] + [("uscrime", 0, 1)]   # the largest enumerations first
+
+
+def a2_ref(dataset, seed, gsize, K):
+    """A2's stored fit (sec. 50.110 planted, sec. 50.104 public): the CSV row and the z of every start."""
+    if dataset in ax.PUBLIC:
+        stem = os.path.join(RES, "a2_factorial", f"A2X_pub_K{K}_{dataset}")
+        if not os.path.exists(stem + ".csv"):
+            stem += "_int"
+    else:
+        stem = os.path.join(RES, "a2_startcheck", f"A2S_g{gsize}_K{K}_{dataset}")
+    rows = [r for r in csv.DictReader(open(stem + ".csv")) if r["combo"] == af.name(COMBO)
+            and (dataset in ax.PUBLIC or int(r["seed"]) == seed)]
+    r = rows[0]
+    res = json.load(open(stem + ".json"))[r["seed"]][af.name(COMBO)]["lbuild"]
+    return r, [np.asarray(q["z"], float) for q in res]
+
+
+def a2_live(z, K, p):
+    """A2 fit -> [(weight, modal set, free features)] of its live components (identical ones merged)."""
+    th = z[:K * p].reshape(K, p); ph = z[K * p:]
+    alpha = 1 / (1 + np.exp(-th)); lw = ph - logsumexp(ph)
+    keep, wt = ax.merge_identical(lw, [alpha])
+    out = [(float(w), frozenset(np.flatnonzero(alpha[k] >= 0.5).tolist()), int(((alpha[k] > 0.1) & (alpha[k] < 0.9)).sum()))
+           for k, w in zip(keep, wt) if w >= LIVE]
+    return sorted(out, key=lambda x: -x[0])
+
+
+def d_live(read):
+    """Disjoint start's readout -> [(weight, modal set, free features, event, exact probability of the event)]."""
+    return [(q["w"], frozenset(map(int, q["set"].split("-"))) if q["set"] else frozenset(), q["free"], q["event"], q["Z"])
+            for q in read if q["w"] >= LIVE]
+
+
+def agreement(per_start):
+    """Share of the pairs of starts whose readouts (a frozenset each) coincide."""
+    n = len(per_start); pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+    return sum(per_start[i] == per_start[j] for i, j in pairs) / len(pairs)
+
+
+def compare_one(job, max_cand=MAX_CAND):
+    dataset, seed, gsize = job
+    t0 = time.perf_counter(); prob = prep(dataset, seed, gsize); t_ex = time.perf_counter() - t0
+    p = prob["p"]; out = []
+    for K in (2, 3, 4):
+        r, tr = run_disjoint(dataset, seed, K, gsize, prob=prob, max_cand=max_cand)
+        ref, zs = a2_ref(dataset, seed, gsize, K)
+        a_pick = a2_live(zs[int(ref["lbuild_pick"])], K, p)
+        d_pick = d_live(tr[r["d_pick"]]["read"])
+        gaps = [abs(w - Z) for w, _, _, _, Z in d_pick]
+        row = dict(family="public" if dataset in ax.PUBLIC else f"planted{p}", dataset=dataset, seed=seed, K=K, p=p,
+                   d_kl=r["d_kl"], a_kl=float(ref["lbuild_kl"]), diff=r["d_kl"] - float(ref["lbuild_kl"]),
+                   d_kl_starts=r["d_kl_starts"], a_kl_starts=ref["lbuild_kl_starts"],
+                   d_found=r.get("d_found", np.nan), a_found=float(ref["lbuild_found"]) if ref.get("lbuild_found") not in (None, "") else np.nan,
+                   d_union=r["d_union"], a_union=float(ref["lbuild_union"]),
+                   d_live=len(d_pick), a_live=len(a_pick),
+                   d_agree_sets=agreement([frozenset(x[1] for x in d_live(s["read"])) for s in tr]),
+                   a_agree_sets=agreement([frozenset(x[1] for x in a2_live(z, K, p)) for z in zs]),
+                   d_agree_events=agreement([frozenset(x[3] for x in d_live(s["read"])) for s in tr]),
+                   d_free_mean=float(np.mean([x[2] for x in d_pick])), a_free_mean=float(np.mean([x[2] for x in a_pick])),
+                   d_gap_max=max(gaps), d_gap_n02=sum(g <= 0.02 for g in gaps), d_gap_n=len(gaps),
+                   d_sec=r["d_sec"], a_sec=float(ref["lbuild_sec"]), exact_sec=round(t_ex, 1),
+                   d_events=r["d_events"], a_comps=";".join(f"{w:.3f}:{'-'.join(map(str, sorted(s)))}" for w, s, _ in a_pick),
+                   max_cand=max_cand)
+        out.append(row)
+        print(f"{dataset} {seed} p {p} K {K}: disjoint {row['d_kl']:.4f} A2 {row['a_kl']:.4f} diff {row['diff']:+.4f} | "
+              f"found {row['d_found']} / {row['a_found']} | agree {row['d_agree_sets']:.1f} / {row['a_agree_sets']:.1f} | "
+              f"{row['d_sec']:.0f}s", flush=True)
+    return out
+
+
+def analyze(path):
+    rows = list(csv.DictReader(open(path)))
+    for r in rows:
+        for k, v in r.items():
+            try:
+                r[k] = float(v)
+            except ValueError:
+                pass
+    fl = lambda xs: float(np.mean(xs)) if xs else float("nan")
+    verdict = {}
+    for fam in ("planted15", "planted20"):
+        R = [r for r in rows if r["family"] == fam]
+        if not R:
+            continue
+        within = sum(r["diff"] <= 0.02 for r in R); better = sum(r["diff"] < -0.02 for r in R)
+        dfound, afound = fl([r["d_found"] for r in R]), fl([r["a_found"] for r in R])
+        ok = within >= 54 and dfound >= afound - 0.1 and len(R) == 60
+        verdict[fam] = "PASS" if ok else "FAIL"
+        byK = {int(K): sum(r["diff"] <= 0.02 for r in R if r["K"] == K) for K in (2, 3, 4)}
+        print(f"==== {fam}: {len(R)} fits; within 0.02 of A2 in {within} (K {byK}); disjoint better by > 0.02 in {better}; "
+              f"mean diff {fl([r['diff'] for r in R]):+.4f}, max {max(r['diff'] for r in R):+.4f}")
+        print(f"  found disjoint {dfound:.3f} A2 {afound:.3f}; union {fl([r['d_union'] for r in R]):.2f} / {fl([r['a_union'] for r in R]):.2f}"
+              f" -> {verdict[fam]}")
+        for K in (2, 3, 4):
+            S = [r for r in R if r["K"] == K]
+            print(f"  K {K}: start agreement (modal sets) disjoint {fl([r['d_agree_sets'] for r in S]):.2f} A2 "
+                  f"{fl([r['a_agree_sets'] for r in S]):.2f}; events {fl([r['d_agree_events'] for r in S]):.2f} | live "
+                  f"{fl([r['d_live'] for r in S]):.2f} / {fl([r['a_live'] for r in S]):.2f} | free features {fl([r['d_free_mean'] for r in S]):.1f}"
+                  f" / {fl([r['a_free_mean'] for r in S]):.1f} | weight within 0.02 of event prob. {int(sum(r['d_gap_n02'] for r in S))}"
+                  f" of {int(sum(r['d_gap_n'] for r in S))} leaves, max gap {max(r['d_gap_max'] for r in S):.3f} | sec median "
+                  f"{np.median([r['d_sec'] for r in S]):.1f} / {np.median([r['a_sec'] for r in S]):.1f}")
+        for r in sorted(R, key=lambda r: -r["diff"]):
+            if r["diff"] > 0.02:
+                print(f"    loss {r['dataset']} {int(r['seed'])} K {int(r['K'])}: {r['d_kl']:.4f} vs {r['a_kl']:.4f} ({r['diff']:+.4f}); "
+                      f"events {r['d_events']} | A2 {r['a_comps']}")
+    print("==== public (A2 fits of sec. 50.104, old search start)")
+    for r in sorted([r for r in rows if r["family"] == "public"], key=lambda r: (r["dataset"], r["K"])):
+        print(f"  {r['dataset']} K {int(r['K'])}: disjoint {r['d_kl']:.4f} A2 {r['a_kl']:.4f} ({r['diff']:+.4f}); union "
+              f"{int(r['d_union'])} / {int(r['a_union'])}; agreement {r['d_agree_sets']:.1f} / {r['a_agree_sets']:.1f}; free "
+              f"{r['d_free_mean']:.1f} / {r['a_free_mean']:.1f}; gap max {r['d_gap_max']:.3f}\n      events {r['d_events']}\n"
+              f"      A2 {r['a_comps']}")
+    print("VERDICT", verdict)
 
 
 # ------------------------------------------------------------------------------------------------ checks
@@ -298,9 +424,28 @@ def main():
     ap.add_argument("--group-size", dest="gsize", type=int, default=3)
     ap.add_argument("--n-each", dest="n_each", type=int, default=5)
     ap.add_argument("--out")
+    ap.add_argument("--compare", action="store_true", help="sec. 50.112: 40 planted + 3 public problems, K 2-4, vs A2")
+    ap.add_argument("--only", nargs="+", help="with --compare: only these dataset:seed:gsize jobs")
+    ap.add_argument("--all-cand", dest="all_cand", action="store_true", help="every free feature of the leaf a split candidate (no cap)")
+    ap.add_argument("--procs", type=int, default=8)
+    ap.add_argument("--analyze")
     a = ap.parse_args()
     if a.check:
         checks(); return
+    if a.analyze:
+        analyze(a.analyze); return
+    if a.compare:
+        from functools import partial
+        from multiprocessing import Pool
+        jobs = JOBS if not a.only else [(d, int(s), int(g)) for d, s, g in (x.split(":") for x in a.only)]
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        rows_ = []
+        with Pool(a.procs) as pool:
+            for rs in pool.imap_unordered(partial(compare_one, max_cand=None if a.all_cand else MAX_CAND), jobs):
+                rows_ += rs                                              # written after every problem
+                with open(a.out, "w", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=list(rows_[0].keys())); w.writeheader(); w.writerows(rows_)
+        return
     rows_, trajs = [], {}
     seeds = [0] if a.dataset in ax.PUBLIC else a.seeds
     for s in seeds:
