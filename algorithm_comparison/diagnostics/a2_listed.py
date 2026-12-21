@@ -300,11 +300,20 @@ def first_start(g, kl_of):
     return best
 
 
+def start_set(th, size=None):
+    """Start of a search over sets from one block th of the random vector: size None = the set {th > 0} (about half the
+    features; sec. 50.81 on); size m = its m largest entries (sec. 50.108: a set of the prior's expected size)."""
+    if size is None:
+        return (th > 0).astype(int)
+    g = np.zeros(len(th), int); g[np.argsort(-th, kind="stable")[:size]] = 1
+    return g
+
+
 # ------------------------------------------------------------------------------------------------ the two arms
-def l_build(z0, K, T, A, rng, n_steps=2000, target=TARGET, cap=CAP):
-    """Listed build-up (arm lbuild)."""
+def l_build(z0, K, T, A, rng, n_steps=2000, target=TARGET, cap=CAP, start_size=None):
+    """Listed build-up (arm lbuild). start_size: where every search starts (start_set); None = as before sec. 50.108."""
     p = T.p; th0 = z0[:K * p].reshape(K, p)
-    sc = mh_search_f(T.score, p, (th0[0] > 0).astype(int), A, rng, n_steps)
+    sc = mh_search_f(T.score, p, start_set(th0[0], start_size), A, rng, n_steps)
     g, _ = max(sc.values(), key=lambda x: x[1])
     lz = T.logZ()
     def kl_of(c, force=False):
@@ -321,7 +330,7 @@ def l_build(z0, K, T, A, rng, n_steps=2000, target=TARGET, cap=CAP):
     F, z, info = fit_L(np.concatenate([logit_start(g, c), [0.0]]), 1, T, target, cap)
     rec = [dict(F=F, F_start=Fs, sharp=c, set="-".join(map(str, np.flatnonzero(g))), scored_first=len(sc), **info)]
     for k in range(1, K):
-        g, r = under_covered_L(z, k, T, F, info["lz"], fit_L.keys, (th0[k] > 0).astype(int), A, rng, n_steps)
+        g, r = under_covered_L(z, k, T, F, info["lz"], fit_L.keys, start_set(th0[k], start_size), A, rng, n_steps)
         th = z[:k * p].reshape(k, p); lw = z[k * p:] - logsumexp(z[k * p:])
         t, rho, r["F_start"], r["F_rest"], r["gain_rest"], r["sharp"] = place_L(th, np.exp(lw), g, T, target, cap)
         r["w_start"] = rho
@@ -353,11 +362,12 @@ def x_build(z0, M, lp, K, A, rng, n_steps=2000):
     return F, z, rec
 
 
-def run_listed(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, arms=("lbuild", "xbuild0"), ex=None, target=None):
+def run_listed(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, arms=("lbuild", "xbuild0"), ex=None, target=None,
+               start_size=None):
     """Both arms from the five random vectors of sec. 50.81 (as ax.run_fw); one search stream per start, the same for
     both arms. Row: exact KL of the chosen start and of every start; for lbuild the listed record.
     Sec. 50.103: ex, target = another target's enumeration and a function returning its fresh Target (a2_factorial.py);
-    None = the model above."""
+    None = the model above. Sec. 50.108: start_size = l_build's search start (lbuild only)."""
     if dataset in ax.PUBLIC:
         seed, gsize = 0, 1
     Xs, y, sigma, G, cols, rmax = ax.design(dataset, seed, gsize)
@@ -381,7 +391,8 @@ def run_listed(dataset, seed, K, gsize=3, n_each=5, n_steps=2000, arms=("lbuild"
         t0 = time.perf_counter(); res = []
         for i in range(n_each):
             t1 = time.perf_counter()
-            F, z, rc = l_build(rand[i], K, T, A, srng(i), n_steps) if name == "lbuild" else x_build(rand[i], M, lp, K, A, srng(i), n_steps)
+            F, z, rc = (l_build(rand[i], K, T, A, srng(i), n_steps, start_size=start_size) if name == "lbuild"
+                        else x_build(rand[i], M, lp, K, A, srng(i), n_steps))
             res.append(dict(start=i, F=F, kl=exact_kl(z), sec=round(time.perf_counter() - t1, 2),
                             z=[round(float(v), 6) for v in z], steps=rc))
         if name == "lbuild":

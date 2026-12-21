@@ -156,8 +156,10 @@ def found(comps, planted):
     return len(u & set(planted)), len(u)
 
 
-def run_factorial(dataset, seed, K, gsize, combos, n_each=5):
-    """All combinations on one problem: per combination the enumeration, lbuild, and (not for BASE) brepw and post."""
+def run_factorial(dataset, seed, K, gsize, combos, n_each=5, start_size=None, lbuild_only=False):
+    """All combinations on one problem: per combination the enumeration, lbuild, and (not for BASE) brepw and post.
+    Sec. 50.108: start_size = lbuild's search start (a2_listed.start_set); lbuild_only skips buildw, brepw and post (the
+    reference fits come from an earlier run)."""
     pub = dataset in ax.PUBLIC
     Xs, y, sigma, G, cols, rmax = ax.design(dataset, 0 if pub else seed, 1 if pub else gsize)
     p = Xs.shape[1]; planted = [] if pub else [g[0] for g in G]
@@ -180,11 +182,13 @@ def run_factorial(dataset, seed, K, gsize, combos, n_each=5):
                    planted="-".join(map(str, planted)),
                    pip_planted=float(np.mean(ex["pip"][planted])) if planted else np.nan,
                    top_set="-".join(map(str, np.flatnonzero(ex["masks"][top]))), top_prob=float(pex[top]),
-                   exact_size=float(pex @ ex["masks"].sum(1)), exact_sec=round(time.perf_counter() - t0, 1))
-        r, rc = al.run_listed(dataset, seed, K, gsize, n_each=n_each, arms=("lbuild",), ex=ex, target=target)
+                   exact_size=float(pex @ ex["masks"].sum(1)), exact_sec=round(time.perf_counter() - t0, 1),
+                   start_size=-1 if start_size is None else start_size)
+        r, rc = al.run_listed(dataset, seed, K, gsize, n_each=n_each, arms=("lbuild",), ex=ex, target=target,
+                              start_size=start_size)
         row.update(r); recs[name(c)] = dict(lbuild=rc["lbuild"])
         arms = ["lbuild"]
-        if c != BASE:
+        if c != BASE and not lbuild_only:
             r2, rc2 = ax.run_fw(dataset, seed, K, gsize, n_each=n_each, only=("brepw", "post"), ex=ex)
             row.update({k: v for k, v in r2.items() if k.split("_")[0] in ("brepw", "buildw", "post")})
             recs[name(c)].update(rc2); arms += ["buildw", "brepw", "post"]
@@ -334,6 +338,8 @@ def main():
     ap.add_argument("--combos", nargs="+", help="e.g. int-one-fixed given-noise-int")
     ap.add_argument("--out")
     ap.add_argument("--resume", action="store_true", help="skip (seed, combination) pairs already in --out")
+    ap.add_argument("--start-size", dest="start_size", type=int, help="sec. 50.108: searches start from this many largest entries")
+    ap.add_argument("--lbuild-only", dest="lbuild_only", action="store_true", help="sec. 50.108: no reference arms")
     a = ap.parse_args()
     if a.check:
         checks(); return
@@ -351,7 +357,7 @@ def main():
         for c in combos:                                    # written after every combination (long jobs)
             if (s, name(c)) in done:
                 print(f"seed {s} {name(c)}: already done", flush=True); continue
-            r, tr = run_factorial(a.dataset, s, a.K, a.gsize, [c])
+            r, tr = run_factorial(a.dataset, s, a.K, a.gsize, [c], start_size=a.start_size, lbuild_only=a.lbuild_only)
             rows_ += r; trajs.setdefault(str(s), {}).update(tr)
             fields = list(dict.fromkeys(k for row in rows_ for k in row))
             with open(a.out, "w", newline="") as f:

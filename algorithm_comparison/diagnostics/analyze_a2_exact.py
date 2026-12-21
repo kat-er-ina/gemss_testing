@@ -851,9 +851,47 @@ def sizeprior(paths):
     print("sec. 50.104 default on fresh problems (int-noise-int, m 5, rule 1 at both sizes):", d)
 
 
+def startcheck(new, old):
+    """Sec. 50.108 check (rule fixed there before any of these fits): the listed build-up with every search started from
+    the 5 largest entries of its random block (A2S_*, int-noise-int, seeds 11-20) against sec. 50.104's fits of the same
+    problems (A2X_*). Best known = min over sec. 50.104's lbuild, buildw, brepw, post and the new lbuild. PASS, each size:
+    the new lbuild within 0.02 nats of the best known in >= 54 of 60. Reported: the old start's count on the same
+    reference, found / union both starts, time."""
+    N = pd.concat([pd.read_csv(x) for x in sorted(glob.glob(os.path.join(new, "A2S_*.csv")))], ignore_index=True)
+    O = pd.concat([pd.read_csv(x) for x in sorted(glob.glob(os.path.join(old, "A2X_*.csv")))], ignore_index=True)
+    key = ["dataset", "seed", "gsize", "K"]
+    O = O[(O.combo == "int-noise-int") & O.dataset.isin(["diabetes", "preterm"])]
+    N = N[N.combo == "int-noise-int"]
+    assert not N.duplicated(key).any() and not O.duplicated(key).any(), "duplicate fits"
+    assert (N.start_size == 5).all(), "new fits must use start size 5"
+    J = O.set_index(key)[["lbuild_kl", "buildw_kl", "brepw_kl", "post_kl", "lbuild_found", "lbuild_union", "lbuild_sec",
+                          "exact_size"]].join(N.set_index(key)[["lbuild_kl", "lbuild_found", "lbuild_union", "lbuild_sec",
+                                                                "lbuild_comps", "lbuild_kl_bestexact"]], rsuffix="_new", how="inner")
+    J["ref"] = J[["lbuild_kl", "buildw_kl", "brepw_kl", "post_kl", "lbuild_kl_new"]].min(axis=1)
+    J["gap_new"] = J.lbuild_kl_new - J.ref; J["gap_old"] = J.lbuild_kl - J.ref
+    print(f"{len(J)} problems with both starts (new {len(N)}, old {len(O)})")
+    verdict = {}
+    for gs, g in J.groupby(level="gsize"):
+        hn, ho = int((g.gap_new <= 0.02).sum()), int((g.gap_old <= 0.02).sum())
+        verdict[5 * gs] = ("PASS" if hn >= 54 else "FAIL") if len(g) == 60 else f"incomplete ({len(g)})"
+        byK = {K: int((h.gap_new <= 0.02).sum()) for K, h in g.groupby(level="K")}
+        print(f"\n==== {5 * gs} features: new start {hn} of {len(g)} (K {byK}), old start {ho}; mean gap new "
+              f"{g.gap_new.mean():.4f} old {g.gap_old.mean():.4f}; new better by > 0.02 in {int((g.gap_old - g.gap_new > 0.02).sum())}, "
+              f"worse by > 0.02 in {int((g.gap_new - g.gap_old > 0.02).sum())}")
+        print(f"  found new {g.lbuild_found_new.mean():.3f} old {g.lbuild_found.mean():.3f}; union new "
+              f"{g.lbuild_union_new.mean():.3f} old {g.lbuild_union.mean():.3f}; lbuild seconds median new "
+              f"{g.lbuild_sec_new.median():.1f} old {g.lbuild_sec.median():.1f} -> {verdict[5 * gs]}")
+        for j in g.index[g.gap_new > 0.02]:
+            print(f"    miss {j}: gap {g.at[j, 'gap_new']:.3f} (old {g.at[j, 'gap_old']:.3f}, best start "
+                  f"{g.at[j, 'lbuild_kl_bestexact'] - g.at[j, 'ref']:.3f}); sets {g.at[j, 'lbuild_comps']}")
+    print("\nVERDICT", verdict)
+
+
 if __name__ == "__main__":
     if "--sizeprior" in sys.argv:
         sizeprior([x for x in sys.argv[1:] if x != "--sizeprior"])
+    elif "--startcheck" in sys.argv:          # --startcheck <dir with A2S_*> <dir with A2X_* of sec. 50.104>
+        startcheck(*[x for x in sys.argv[1:] if x != "--startcheck"])
     elif "--factorial" in sys.argv:
         factorial([x for x in sys.argv[1:] if x != "--factorial"])
     elif "--listed" in sys.argv:
