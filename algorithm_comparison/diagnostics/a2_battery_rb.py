@@ -92,20 +92,109 @@ class Climber:
         return U
 
 
-def readout_scaled(T, cl, z, K, p, rows, rng, N=N_READ, n_boot=N_BOOT):
+def log_q_flat(G, z, K, eps):
+    """log density of q_eps = q followed by flipping each feature with probability eps (inclusion (1 - 2 eps) a + eps)."""
+    la, _, lpi = sa.parts(z, K, G.shape[1])
+    a = (1 - 2 * eps) * np.exp(la) + eps
+    return logsumexp(G @ np.log(a).T + (1 - G) @ np.log1p(-a).T + lpi, axis=1)
+
+
+def draw_proposal(z, K, p, N, rng, defensive=None):
+    """N draws from q, or from the defensive mixture (1 - lam) q + lam q_eps (defensive = (lam, eps)); returns the draws
+    and the proposal's log density at them (None for q alone: the caller computes it on the off-list draws only)."""
+    Gd = sa.draw(z, K, p, N, rng)
+    if defensive is None:
+        return Gd, None
+    lam, eps = defensive
+    fl = rng.random(N) < lam
+    Gd[fl] ^= (rng.random((int(fl.sum()), p)) < eps).astype(np.uint8)
+    G = Gd.astype(float)
+    return Gd, np.logaddexp(np.log1p(-lam) + sa.log_q_rows(G, z, K), np.log(lam) + log_q_flat(G, z, K, eps))
+
+
+def bmix_logpdf(G, LA, L1A, lw):
+    """log density of a mixture of product Bernoullis (log inclusion LA, log exclusion L1A: (J, p); log weights lw)."""
+    return logsumexp(G @ LA.T + (1 - G) @ L1A.T + lw, axis=1)
+
+
+def bmix_draw(LA, lw, N, rng):
+    j = rng.choice(len(lw), size=N, p=np.exp(lw - logsumexp(lw)))
+    return (rng.random((N, LA.shape[1])) < np.exp(LA)[j]).astype(np.uint8)
+
+
+def weighted_em(G, w, A, lw, lo, n_iter=50, tol=1e-8):
+    """Weighted EM for a mixture of product Bernoullis: maximise sum_i w_i log Q(g_i) (Cornuet et al.'s KL(Pi || Q)
+    criterion); inclusion probabilities kept in [lo, 1 - lo] (the constrained maximiser of each concave coordinate
+    term). Components that lose all responsibility get weight zero. Returns A, log weights."""
+    w = w / w.sum(); prev = -np.inf
+    for _ in range(n_iter):
+        L = G @ np.log(A).T + (1 - G) @ np.log1p(-A).T + lw
+        ll = logsumexp(L, axis=1); obj = float(w @ ll)
+        R = np.exp(L - ll[:, None]) * w[:, None]; nk = R.sum(0)
+        live = nk > 1e-12
+        A = A.copy(); A[live] = np.clip((R[:, live].T @ G) / nk[live, None], lo, 1 - lo)
+        with np.errstate(divide="ignore"):
+            lw = np.where(live, np.log(np.maximum(nk, 1e-300)), -np.inf)
+        lw = lw - logsumexp(lw)
+        if obj - prev < tol:
+            break
+        prev = obj
+    return A, lw
+
+
+def amis_draws(T, U, z, K, p, N, rng, rounds=5, lam=0.5, info=None):
+    """Sec. 50.127: AMIS (Cornuet et al. 2012, Algorithm 1) for the draws outside the exact part U. Q_0 = the defensive
+    mixture (1 - lam) q + lam q_eps (eps 1/p) as 2K product Bernoullis, N_0 = N / 2; then `rounds` rounds of equal size,
+    each proposal fitted by weighted EM (started at the previous one, probabilities in [1/p, 1 - 1/p]) on all draws
+    outside U with deterministic-mixture weights. Returns the draws and log of sum_l N_l Q_l(g) / N at every draw."""
+    eps = 1.0 / p
+    la, l1a, lpi = sa.parts(z, K, p)
+    ae = (1 - 2 * eps) * np.exp(la) + eps
+    props = [(np.vstack([la, np.log(ae)]), np.vstack([l1a, np.log1p(-ae)]),
+              np.concatenate([np.log1p(-lam) + lpi, np.log(lam) + lpi]))]
+    sizes = [N // 2] + [(N - N // 2) // rounds] * rounds
+    sizes[-1] += N - sum(sizes)
+    G = np.zeros((0, p), np.uint8); ldens = []                      # ldens[l]: log Q_l at every draw so far
+    for t, Nt in enumerate(sizes):
+        LA, L1A, lw = props[t]
+        G = np.vstack([G, bmix_draw(LA, lw, Nt, rng)]); Gf = G.astype(float)
+        ldens = [bmix_logpdf(Gf, *pr) for pr in props[:t + 1]]
+        ldel = logsumexp(np.array([np.log(n) + ld for n, ld in zip(sizes[:t + 1], ldens)]), axis=0) - np.log(sum(sizes[:t + 1]))
+        if t == len(sizes) - 1:
+            break
+        off = np.array([g.tobytes() not in U for g in G])
+        nxt = props[t]
+        if off.any():
+            lt = np.array([T.score(g) for g in G[off]]) - ldel[off]
+            w = np.exp(lt - lt.max())
+            A, lwn = weighted_em(Gf[off], w, np.exp(props[t][0]), props[t][2], eps)
+            nxt = (np.log(A), np.log1p(-A), lwn)
+        props.append(nxt)
+    if info is not None:
+        info["props"] = props; info["sizes"] = sizes
+    return G, ldel
+
+
+def readout_scaled(T, cl, z, K, p, rows, rng, N=N_READ, n_boot=N_BOOT, defensive=None, diag=None, amis=None):
     """Stratified readout (sec. 50.120's formula) through the scorer. Returns dict root(bytes) -> probability, dict
-    root -> bootstrap standard error, the number of draws outside the exact part, |U|."""
+    root -> bootstrap standard error, the number of draws outside the exact part, |U|. defensive = (lam, eps): the draws
+    outside the exact part come from (1 - lam) q + lam q_eps and are weighted by p~ / that (sec. 50.125). diag (dict):
+    filled with the Kish effective-sample fraction of the off-list weights and the largest weight's share. amis = number
+    of adaptive rounds (sec. 50.127; draws and weights from amis_draws)."""
     U = cl.exact_part(rows)
     keys = list(U)
     sc = np.array([T.score(np.frombuffer(k, np.uint8)) for k in keys]); c0 = float(sc.max())
     exact = {}
     for k, s in zip(keys, sc):
         exact[U[k]] = exact.get(U[k], 0.0) + float(np.exp(s - c0))
-    Gd = sa.draw(z, K, p, N, rng)
+    if amis:
+        Gd, lprop = amis_draws(T, U, z, K, p, N, rng, rounds=amis)
+    else:
+        Gd, lprop = draw_proposal(z, K, p, N, rng, defensive)
     off = [i for i, g in enumerate(Gd) if g.tobytes() not in U]
     roots, w = [], np.zeros(N)
     if off:
-        lq = sa.log_q_rows(Gd[off].astype(float), z, K)
+        lq = sa.log_q_rows(Gd[off].astype(float), z, K) if lprop is None else lprop[off]
         for j, i in enumerate(off):
             roots.append(cl.climb(Gd[i]))
             w[i] = float(np.exp(T.score(Gd[i]) - c0 - lq[j]))
@@ -125,6 +214,10 @@ def readout_scaled(T, cl, z, K, p, rows, rng, N=N_READ, n_boot=N_BOOT):
         return num / num.sum()
 
     P = probs(np.arange(N))
+    if diag is not None:
+        wo = w[off] if off else np.zeros(1)
+        diag["ess"] = float(wo.sum() ** 2 / max(len(wo) * (wo ** 2).sum(), 1e-300)) if wo.any() else 1.0
+        diag["wmax"] = float(wo.max() / wo.sum()) if wo.any() else 0.0
     se = np.array([probs(rng.integers(0, N, N)) for _ in range(n_boot)]).std(0) if off and n_boot else np.zeros(len(hyps))
     return ({h: float(v) for h, v in zip(hyps, P)}, {h: float(s) for h, s in zip(hyps, se)}, len(off), len(U))
 
@@ -342,9 +435,127 @@ def checks():
     print("SUMMARY", {k: ("pass" if v else "FAIL") for k, v in ok.items()})
 
 
+B3_PROBS = (("diabetes", 11, 3, 3), ("preterm", 12, 3, 2), ("diabetes", 13, 4, 3), ("preterm", 14, 4, 4))
+
+
+def defensive_test(out):
+    """Sec. 50.125: the stratified readout with draws from q against the defensive mixture q/2 + q_eps/2 (eps 1/p), on
+    B3's exact problems; D0 first (the mixture's density sums to one; its estimate converges to the exact hypotheses)."""
+    import a2_disjoint as dj
+    import pandas as pd
+    # D0: density and consistency on diabetes 11 (15 features)
+    prob = dj.prep("diabetes", 11, 3); p = prob["p"]; lpc = hy.by_code(prob["ex"]); ex_h, _ = hy.exact_hyp(lpc)
+    ref, zs = dj.a2_ref("diabetes", 11, 3, 3); z = zs[int(ref["lbuild_pick"])]
+    allG = ((np.arange(2 ** p)[:, None] >> np.arange(p)) & 1).astype(float)
+    lam, eps = 0.5, 1.0 / p
+    lmix = np.logaddexp(np.log1p(-lam) + sa.log_q_rows(allG, z, 3), np.log(lam) + log_q_flat(allG, z, 3, eps))
+    s = float(np.exp(logsumexp(lmix)))
+    G = draw_proposal(z, 3, p, 400000, np.random.default_rng(3), (lam, eps))[0]
+    freq = np.bincount(hy.codes_of(G), minlength=2 ** p) / len(G)
+    tv = 0.5 * float(np.abs(freq - np.exp(lmix)).sum())
+    # tolerance changed after the first run (TV < 0.02 failed at 0.0231): sampling noise alone gives TV of that size over
+    # 32,768 sets, so the draws are tested by chi-square goodness of fit (sets expected < 5 times pooled) and the TV of
+    # 400,000 exact draws from the density is printed as the noise level
+    from scipy.stats import chisquare
+    e = np.exp(lmix) * len(G); o = freq * len(G); big = e >= 5
+    pv = float(chisquare(np.append(o[big], o[~big].sum()), np.append(e[big], e[~big].sum())).pvalue)
+    ref_freq = np.bincount(np.random.default_rng(5).choice(2 ** p, len(G), p=np.exp(lmix) / np.exp(lmix).sum()),
+                           minlength=2 ** p) / len(G)
+    tv_ref = 0.5 * float(np.abs(ref_freq - np.exp(lmix)).sum())
+    keys, _ = al.list_mixture(z, 3, p, al.TARGET, 50); L = np.array(list(keys.values()))
+    T = af.FTarget(prob["model"]); cl = Climber(T, p)
+    P, _, _, _ = readout_scaled(T, cl, z, 3, p, L, np.random.default_rng(4), 200000, n_boot=0, defensive=(lam, eps))
+    Pc = {int(hy.codes_of(np.frombuffer(h, np.uint8)[None])[0]): v for h, v in P.items()}
+    d0 = hy.change(Pc, ex_h)
+    ok0 = abs(s - 1) < 1e-10 and pv >= 1e-3 and d0 < 0.01
+    print(f"D0 mixture density sums to {s:.12f}; draws vs density: chi-square p {pv:.3f} ({int(big.sum())} bins + pooled), "
+          f"TV {tv:.4f} (exact draws from the density: {tv_ref:.4f}); readout with 200,000 draws vs exact {d0:.4f} -> "
+          f"{'pass' if ok0 else 'FAIL'} (sum 1, chi-square p >= 0.001, change < 0.01)", flush=True)
+    if not ok0:
+        return
+    arms = (("q", None, N_READ), ("mix", "mix", N_READ), ("mix4000", "mix", 4 * N_READ))
+    trials(out, arms, slack=1e-12, decide="mix")
+
+
+def trials(out, arms, slack, decide):
+    """The 80 readouts (B3's 4 problems x caps 50 / 200 x 10 replications) for each arm (name, kind, draws); kind None =
+    q, "mix" = sec. 50.125's defensive mixture, "amis" = sec. 50.127. A major hypothesis is covered when its error is at
+    most 1.96 SE + slack (sec. 50.125: 1e-12; sec. 50.127: 1e-4)."""
+    import a2_disjoint as dj
+    import pandas as pd
+    rows = []
+    for ds, seed, gsize, K in B3_PROBS:
+        prob = dj.prep(ds, seed, gsize); p = prob["p"]; lpc = hy.by_code(prob["ex"]); ex_h, _ = hy.exact_hyp(lpc)
+        ref, zs = dj.a2_ref(ds, seed, gsize, K); z = zs[int(ref["lbuild_pick"])]
+        T = af.FTarget(prob["model"])
+        for cap in (50, 200):
+            keys, _ = al.list_mixture(z, K, p, al.TARGET, cap); L = np.array(list(keys.values()))
+            cl = Climber(T, p)
+            for arm, kind, N in arms:
+                for r in range(10):
+                    if kind is None:
+                        sd, kw = (7, r, cap, seed), {}
+                    elif kind == "mix":
+                        sd, kw = (7, r, cap, seed, N), dict(defensive=(0.5, 1.0 / p))
+                    else:
+                        sd, kw = (7, r, cap, seed, N, 2), dict(amis=5)
+                    dg = {}
+                    P, SE, n_off, nU = readout_scaled(T, cl, z, K, p, L, np.random.default_rng(sd), N, diag=dg, **kw)
+                    Pc = {int(hy.codes_of(np.frombuffer(h, np.uint8)[None])[0]): (v, SE[h]) for h, v in P.items()}
+                    cov = [abs(Pc.get(h, (0.0, 0.0))[0] - v) <= 1.96 * Pc.get(h, (0.0, 0.0))[1] + slack
+                           for h, v in ex_h.items() if v >= MAJOR]
+                    err = hy.change({h: v for h, (v, _) in Pc.items()}, ex_h)
+                    rows.append(dict(dataset=ds, seed=seed, K=K, p=p, cap=cap, arm=arm, N=N, rep=r, n_off=n_off,
+                                     U=nU, change=err, ok=int(err <= TOL), n_cov=len(cov), covered=sum(cov),
+                                     ess=dg["ess"], wmax=dg["wmax"]))
+            g = pd.DataFrame(rows); g = g[(g.dataset == ds) & (g.seed == seed) & (g.cap == cap)]
+            print(f"  {ds} {seed} K {K} cap {cap}: " + "; ".join(
+                f"{a}: within 0.02 {int(h.ok.sum())}/10, change median {h.change.median():.3f} max {h.change.max():.3f}, "
+                f"coverage {h.covered.sum() / max(h.n_cov.sum(), 1):.2f}, ESS {h.ess.median():.2f}"
+                for a, h in g.groupby("arm", sort=False)), flush=True)
+    d = pd.DataFrame(rows); d.to_csv(out, index=False)
+    print("\narm      within 0.02     coverage   change median / q90 / max   ESS median   largest weight median")
+    verdict = {}
+    for a, h in d.groupby("arm", sort=False):
+        cv = h.covered.sum() / h.n_cov.sum(); acc = h.ok.mean()
+        print(f"{a:8s} {int(h.ok.sum()):3d}/{len(h)} ({acc:.2f})   {cv:.3f}      {h.change.median():.3f} / "
+              f"{h.change.quantile(0.9):.3f} / {h.change.max():.3f}         {h.ess.median():.3f}        {h.wmax.median():.3f}")
+        verdict[a] = "PASS" if cv >= 0.90 and acc >= 0.90 else "FAIL"
+    print("per problem, within 0.02 (of 20):")
+    print(d.groupby(["arm", "dataset", "seed"], sort=False).ok.sum().unstack([1, 2]).to_string())
+    print(f"VERDICT ({decide} decides; the others are anchors or reported)", verdict)
+
+
+def amis_test(out):
+    """Sec. 50.127. A0 first (diabetes 11, 15 features): every proposal's density sums to one; the AMIS readout with
+    100,000 draws is within 0.01 of exact."""
+    import a2_disjoint as dj
+    prob = dj.prep("diabetes", 11, 3); p = prob["p"]; lpc = hy.by_code(prob["ex"]); ex_h, _ = hy.exact_hyp(lpc)
+    ref, zs = dj.a2_ref("diabetes", 11, 3, 3); z = zs[int(ref["lbuild_pick"])]
+    keys, _ = al.list_mixture(z, 3, p, al.TARGET, 50); L = np.array(list(keys.values()))
+    T = af.FTarget(prob["model"]); cl = Climber(T, p)
+    info = {}
+    amis_draws(T, cl.exact_part(L), z, 3, p, 4000, np.random.default_rng(6), info=info)
+    allG = ((np.arange(2 ** p)[:, None] >> np.arange(p)) & 1).astype(float)
+    sums = [float(np.exp(logsumexp(bmix_logpdf(allG, *pr)))) for pr in info["props"]]
+    P, _, _, _ = readout_scaled(T, cl, z, 3, p, L, np.random.default_rng(4), 100000, n_boot=0, amis=5)
+    Pc = {int(hy.codes_of(np.frombuffer(h, np.uint8)[None])[0]): v for h, v in P.items()}
+    d0 = hy.change(Pc, ex_h)
+    ok0 = max(abs(x - 1) for x in sums) < 1e-10 and d0 < 0.01
+    print(f"A0 proposal densities sum to {', '.join(f'{x:.12f}' for x in sums)}; AMIS readout with 100,000 draws vs exact "
+          f"{d0:.4f} -> {'pass' if ok0 else 'FAIL'} (sums 1, change < 0.01)", flush=True)
+    if not ok0:
+        return
+    arms = (("q", None, N_READ), ("mix", "mix", N_READ), ("mix4000", "mix", 4 * N_READ),
+            ("amis", "amis", N_READ), ("amis4000", "amis", 4 * N_READ))
+    trials(out, arms, slack=1e-4, decide="amis")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--defensive-test", dest="defensive_test")
+    ap.add_argument("--amis-test", dest="amis_test")
     ap.add_argument("--compare", nargs=2)
     ap.add_argument("--analyze")
     ap.add_argument("--compare-csv", dest="compare_csv")
@@ -359,6 +570,10 @@ def main():
     a = ap.parse_args()
     if a.check:
         return checks()
+    if a.defensive_test:
+        return defensive_test(a.defensive_test)
+    if a.amis_test:
+        return amis_test(a.amis_test)
     if a.compare:
         return compare(*a.compare, a.out)
     if a.analyze:
