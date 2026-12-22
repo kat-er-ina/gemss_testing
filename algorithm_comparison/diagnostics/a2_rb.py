@@ -50,14 +50,30 @@ SAMPLED_CSV = os.path.join(dj.RES, "a2_sampled", "sampled.csv")
 
 
 # ------------------------------------------------------------------------------------------------ scores and draws
+_HASH_W = {}
+
+
+def setcodes(G):
+    """One integer per set: the bit code (bit j = feature j) up to 62 features, as a2_hypotheses; beyond that a 64-bit
+    hash (random odd weights, arithmetic mod 2^64; sec. 50.124: the bit code overflows at p 220 / 487). Collisions have
+    probability ~ n^2 / 2^64, negligible for the millions of sets of one fit."""
+    p = G.shape[1]
+    if p <= 62:
+        return hy.codes_of(G)
+    W = _HASH_W.get(p)
+    if W is None:
+        W = _HASH_W[p] = np.random.default_rng(50124).integers(1, 2 ** 63, p, dtype=np.uint64) * np.uint64(2) + np.uint64(1)
+    with np.errstate(over="ignore"):
+        return (np.asarray(G, np.uint64) * W[None, :]).sum(1, dtype=np.uint64).view(np.int64)
+
+
 class Scorer:
     """Scores of sets by integer code, through T.score (so T's cache and log Z^ see every scored set)."""
     def __init__(self, T):
         self.T, self.c = T, {}
-        self.pw = np.int64(1) << np.arange(T.p, dtype=np.int64)
 
     def lp(self, G):
-        codes = G.astype(np.int64) @ self.pw
+        codes = setcodes(G)
         u, first, inv = np.unique(codes, return_index=True, return_inverse=True)
         vals = np.empty(len(u))
         for i, (c, r) in enumerate(zip(u.tolist(), first.tolist())):
@@ -75,7 +91,7 @@ def draw_off(z, K, p, M, Lcodes, qC, rng, max_total=MAX_TOTAL):
     while n_acc < M and total < max_total:
         n = min(batch, max_total - total)
         G = sa.draw(z, K, p, n, rng); total += n
-        off = ~np.isin(hy.codes_of(G), Lcodes)
+        off = ~np.isin(setcodes(G), Lcodes)
         out.append(G[off]); n_acc += int(off.sum())
     G = np.concatenate(out)[:M] if out else np.zeros((0, p), np.uint8)
     return G, total
@@ -131,7 +147,7 @@ def listing(z, K, p, cap, lp_of):
     (score - log Z^): the listed part and the draws use the same function (2026-12-22 fix: the draws had missed it)."""
     keys, cov = al.list_mixture(z, K, p, TARGET, cap)
     ML = np.array(list(keys.values()), np.uint8)
-    return keys, cov, ML.astype(float), lp_of(ML), np.sort(hy.codes_of(ML))
+    return keys, cov, ML.astype(float), lp_of(ML), np.sort(setcodes(ML))
 
 
 def adam_phase(z, K, p, cap, lr, rng, lp_of, lz, M=M_DRAW, max_it=MAX_IT):
