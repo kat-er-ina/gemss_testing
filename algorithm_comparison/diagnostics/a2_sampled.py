@@ -284,10 +284,11 @@ def run_problem(job, caps):
 def best_known(ds, seed, gsize, K):
     """Sec. 50.110's reference: min of sec. 50.104's lbuild, buildw, brepw, post and sec. 50.110's lbuild."""
     vals = []
-    f = os.path.join(dj.RES, "a2_factorial", f"A2X_g{gsize}_K{K}_{ds}_int.csv")
-    for r in csv.DictReader(open(f)):
-        if r["combo"] == af.name(COMBO) and int(r["seed"]) == seed:
-            vals += [float(r[k]) for k in ("lbuild_kl", "buildw_kl", "brepw_kl", "post_kl") if r.get(k) not in (None, "")]
+    for f in sorted(glob.glob(os.path.join(dj.RES, "a2_factorial", f"A2X_g{gsize}_K{K}_{ds}*.csv"))):   # as --startcheck
+        for r in csv.DictReader(open(f)):
+            if r["combo"] == af.name(COMBO) and int(r["seed"]) == seed:
+                vals += [float(r[k]) for k in ("lbuild_kl", "buildw_kl", "brepw_kl", "post_kl") if r.get(k) not in (None, "")]
+    assert vals, f"no sec. 50.104 reference for {ds} {seed} g{gsize} K {K}"
     ref, _ = dj.a2_ref(ds, seed, gsize, K)
     vals.append(float(ref["lbuild_kl"]))
     return min(vals)
