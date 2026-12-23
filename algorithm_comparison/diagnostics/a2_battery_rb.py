@@ -9,7 +9,9 @@ Readouts  (a) the battery's (live components, found, union; posterior noise) on 
           sec. 50.108; (b) the stratified hypothesis readout (sec. 50.120) through the scorer, no enumeration: exact part =
           the listed sets plus their steepest-ascent paths (every single flip scored), N draws from q outside it
           classified by their own ascent and weighted by p~ / q; bootstrap standard errors over the draws. Hypotheses
-          >= 0.05 are major; found / union over their union, as the battery's.
+          >= 0.05 are major; found / union over their union, as the battery's. Since 2026-12-23 (sec. 50.129) the draws
+          come from AMIS (4,000 draws: 2,000 from the defensive mixture, then 5 adaptive rounds of 400; sec. 50.127);
+          the bootstrap standard errors are approximate (they ignore the adaptation; coverage 0.85 in sec. 50.128).
 K path    (reported, no rule) the readout after every build-up step k = 2..K of the start with the lowest estimate at k;
           the K rule along that path (smallest k whose readout changes no hypothesis by more than 0.02 at k + 1).
 Compare   (--compare, after both batteries finish) Liu et al.'s estimate (2,000 draws) for this fit and sec. 50.108's
@@ -35,6 +37,7 @@ import a2_rb as rb                                          # noqa: E402
 import a2_battery as bt                                     # noqa: E402
 
 CAP, LR, N_READ, N_BOOT = 200, 0.2, 1000, 200
+N_AMIS, AMIS_ROUNDS = 4000, 5                # the readout adopted 2026-12-23 (sec. 50.128-50.129)
 MAJOR, KEEP, TOL = hy.MAJOR, 0.01, hy.TOL
 REF = bt.REF
 
@@ -286,13 +289,17 @@ def run(dataset, rep, K, slab, n_each=5, n_steps=2000, m=5, start_size=5, cap=CA
             fk = [rb.F_eval(r["path"][k], k, T, cap, erng(k, i))[0] for i, r in enumerate(res)]
             ik = int(np.argmin(fk)); zk = res[ik]["path"][k]
         keys, _ = al.list_mixture(zk, k, p, al.TARGET, cap)
+        t3 = time.perf_counter(); dg = {}
         P, SE, n_off, nU = readout_scaled(T, cl, zk, k, p, list(keys.values()),
-                                          np.random.default_rng((50124, rep, len(dataset), k, 2)))
-        path_ro[k] = dict(start=ik, ro=hyp_str(P, SE, p), n_off=n_off, U=nU)
+                                          np.random.default_rng((50124, rep, len(dataset), k, 2)), N_AMIS,
+                                          amis=AMIS_ROUNDS, diag=dg)
+        path_ro[k] = dict(start=ik, ro=hyp_str(P, SE, p), n_off=n_off, U=nU, ess=dg["ess"],
+                          sec=time.perf_counter() - t3)
         if k == K:
             PK, SEK, offK, UK = P, SE, n_off, nU
         print(f"  readout k {k}: start {ik}, {sum(v >= MAJOR for v in P.values())} major, |U| {nU}, draws outside {n_off}, "
-              f"{time.perf_counter() - t2:.0f}s so far", flush=True)
+              f"ESS {dg['ess']:.2f}, {path_ro[k]['sec']:.0f}s ({time.perf_counter() - t2:.0f}s so far, "
+              f"{len(T.cache)} sets scored)", flush=True)
     sec_ro = time.perf_counter() - t2
     kstop = None
     if path_rule:
@@ -306,7 +313,8 @@ def run(dataset, rep, K, slab, n_each=5, n_steps=2000, m=5, start_size=5, cap=CA
                F_eval=Fe[pick][0], F_eval_se=Fe[pick][1], F_eval_starts=";".join(f"{f:.4f}" for f, _ in Fe),
                noise_sd_q=float(np.sqrt(nv)), noise_ratio_q=float(np.sqrt(nv)) / sigma,
                **ro, **hf, hyp=hyp_str(PK, SEK, p), readout_off=offK, readout_U=UK,
-               max_se_major=max((SEK[h] for h, v in PK.items() if v >= MAJOR), default=0.0),
+               max_se_major=max((SEK[h] for h, v in PK.items() if v >= MAJOR), default=0.0), ess_K=path_ro[K]["ess"],
+               sec_readout_K=path_ro[K]["sec"],
                kstop_path=-1 if kstop is None else kstop,
                left_pick=res[pick]["steps"][-1]["left"], left_max=max(s["left"] for s in st),
                iters_med=float(np.median([s["iters"] for s in st])), iters_max=max(s["iters"] for s in st),
